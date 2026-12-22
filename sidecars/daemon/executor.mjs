@@ -1,0 +1,758 @@
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { formatHydrateMessage } from './capsule-builder.mjs';
+import { DEFAULT_POLICY } from './policy-engine.mjs';
+
+export function resolvePluginDataDir({ homeDir = osHomedirFallback(), env = process.env } = {}) {
+  const explicit = String(
+    env?.AUTO_COMPACT_PLUGIN_DATA || env?.AGY_AUTO_COMPACT_DATA_DIR || env?.PLUGIN_DATA || ''
+  ).trim();
+  if (explicit && !explicit.includes('${')) return explicit;
+  return join(homeDir, '.gemini', 'antigravity', 'sidecar_data', 'agy-auto-compact', 'daemon', 'data');
+}
+
+function osHomedirFallback() {
+  return homedir();
+}
+
+function isPidAlive(pid) {
+  const n = Number(pid);
+  if (!Number.isInteger(n) || n <= 0) return false;
+  if (n === process.pid) return true;
+  try {
+    process.kill(n, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+function readLiveHubDaemons(homeDir) {
+  const candidates = [];
+  const daemonDirs = [
+    join(homeDir, '.gemini', 'antigravity', 'daemon'),
+    join(homeDir, '.gemini', 'antigravity-cli', 'daemon'),
+  ];
+
+  for (const dir of daemonDirs) {
+    if (!existsSync(dir)) continue;
+    let names = [];
+    try {
+      names = readdirSync(dir);
+    } catch {
+      continue;
+    }
+    for (const name of names) {
+      if (!/^hub_.*\.json$/i.test(name)) continue;
+      const fullPath = join(dir, name);
+      try {
+        const st = statSync(fullPath);
+        const parsed = JSON.parse(readFileSync(fullPath, 'utf8'));
+        const pid = Number(parsed?.pid) || 0;
+        if (pid > 0 && !isPidAlive(pid)) continue;
+        const csrfToken = String(parsed?.csrfToken || parsed?.csrf_token || '').trim();
+        const port = Number(parsed?.httpPort || parsed?.port || parsed?.httpsPort) || 0;
+        if (!csrfToken || port <= 0 || port > 65535) continue;
+        candidates.push({
+          pid,
+          port,
+          lsAddress: `127.0.0.1:${port}`,
+          csrfToken,
+          mtimeMs: Number(st.mtimeMs) || 0,
+        });
+      } catch {
+        // Ignore transient/corrupt hub file
+      }
+    }
+  }
+  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs || b.pid - a.pid);
+  return candidates;
+}
+
+function readDevToolsActivePort({ homeDir, appDataDir, fallbackToProcessAppData = true }) {
+  const candidates = [];
+  if (appDataDir) {
+    candidates.push(join(appDataDir, 'Antigravity', 'DevToolsActivePort'));
+  }
+  if (
+    fallbackToProcessAppData &&
+    process.platform === 'win32' &&
+    process.env.APPDATA &&
+    process.env.APPDATA !== appDataDir
+  ) {
+    candidates.push(join(process.env.APPDATA, 'Antigravity', 'DevToolsActivePort'));
+  }
+  if (process.platform === 'darwin') {
+    candidates.push(join(homeDir, 'Library', 'Application Support', 'Antigravity', 'DevToolsActivePort'));
+  }
+  candidates.push(join(homeDir, '.config', 'Antigravity', 'DevToolsActivePort'));
+
+  for (const file of candidates) {
+    if (!existsSync(file)) continue;
+    try {
+      const lines = readFileSync(file, 'utf8').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      const port = Number(lines[0]);
+      if (Number.isInteger(port) && port > 0 && port <= 65535) {
+        return { port, wsPath: lines[1] || '' };
+      }
+    } catch {
+      // Ignore unreadable port file
+    }
+  }
+  return { port: null, wsPath: '' };
+}
+
+/**
+ * Probe available compaction execution tiers from LS daemon files, env vars, and DevToolsActivePort.
+ */
+export async function probeChannels({
+  homeDir = homedir(),
+  appDataDir,
+  env = process.env,
+  fetchImpl = globalThis.fetch,
+  verifyLive = false,
+} = {}) {
+  let lsAddress = String(env?.ANTIGRAVITY_LS_ADDRESS || '').trim();
+  let csrfToken = String(env?.ANTIGRAVITY_CSRF_TOKEN || '').trim();
+
+  if (!lsAddress || !csrfToken) {
+    const hubs = readLiveHubDaemons(homeDir);
+    if (hubs.length > 0) {
+      if (!lsAddress) lsAddress = hubs[0].lsAddress;
+      if (!csrfToken) csrfToken = hubs[0].csrfToken;
+    }
+  }
+
+  const effectiveAppDataDir = appDataDir !== undefined ? appDataDir : (env?.APPDATA ?? process.env.APPDATA);
+  const { port: devToolsPort } = readDevToolsActivePort({
+    homeDir,
+    appDataDir: effectiveAppDataDir,
+    fallbackToProcessAppData: appDataDir === undefined && !Object.prototype.hasOwnProperty.call(env || {}, 'APPDATA'),
+  });
+  let tier1bAvailable = Number.isInteger(devToolsPort) && devToolsPort > 0;
+
+  if (tier1bAvailable && (verifyLive || fetchImpl !== globalThis.fetch) && typeof fetchImpl === 'function') {
+    try {
+      const res = await fetchImpl(`http://127.0.0.1:${devToolsPort}/json/version`, {
+        signal: AbortSignal.timeout(1000),
+      });
+      tier1bAvailable = Boolean(res?.ok);
+    } catch {
+      tier1bAvailable = false;
+    }
+  }
+
+  const csrfTokenPresent = Boolean(csrfToken);
+  const tier2Available = Boolean(lsAddress && csrfTokenPresent);
+
+  return {
+    tier1aAvailable: false,
+    tier1bAvailable,
+    tier2Available,
+    devToolsPort: devToolsPort || null,
+    lsAddress: lsAddress || null,
+    csrfTokenPresent,
+  };
+}
+
+/**
+ * Atomic exclusive file mutex lock with stale TTL and dead-PID cleanup.
+ */
+export function acquireCdpLock(lockPath, ttlMs = 30000) {
+  if (!lockPath) return false;
+  mkdirSync(dirname(lockPath), { recursive: true });
+  const payload = JSON.stringify({ pid: process.pid, createdAtMs: Date.now() });
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let fd = null;
+    try {
+      fd = openSync(lockPath, 'wx');
+      writeFileSync(fd, payload, 'utf8');
+      closeSync(fd);
+      return true;
+    } catch (err) {
+      if (fd !== null) {
+        try {
+          closeSync(fd);
+        } catch {
+          // Ignore close error
+        }
+      }
+      if (err?.code !== 'EEXIST') return false;
+
+      let stale = false;
+      try {
+        const raw = JSON.parse(readFileSync(lockPath, 'utf8'));
+        const ageMs = Date.now() - (Number(raw?.createdAtMs) || 0);
+        const holderPid = Number(raw?.pid) || 0;
+        if (ageMs >= ttlMs || ageMs < -60000 || (holderPid > 0 && !isPidAlive(holderPid))) {
+          stale = true;
+        }
+      } catch {
+        stale = true;
+      }
+
+      if (!stale) return false;
+      try {
+        unlinkSync(lockPath);
+      } catch {
+        return false;
+      }
+    }
+  }
+  return false;
+}
+
+export function releaseCdpLock(lockPath) {
+  if (!lockPath || !existsSync(lockPath)) return false;
+  try {
+    unlinkSync(lockPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function callLsJson(lsAddress, csrfToken, method, body, fetchImpl) {
+  const res = await fetchImpl(`http://${lsAddress}/product.v1.ConversationService/${method}`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Connect-Protocol-Version': '1',
+      'x-antigravity-csrf-token': csrfToken,
+    },
+    body: JSON.stringify(body || {}),
+    signal: AbortSignal.timeout(8000),
+  });
+  const text = await res.text();
+  let data = null;
+  try {
+    data = text ? JSON.parse(text) : {};
+  } catch {
+    data = { raw: text };
+  }
+  return { ok: res.ok, status: res.status, data };
+}
+
+function createWebSocketCdpSession(wsUrl, timeoutMs = 8000) {
+  return new Promise((resolve, reject) => {
+    const WsCtor = globalThis.WebSocket;
+    if (typeof WsCtor !== 'function') {
+      reject(new Error('globalThis.WebSocket unavailable'));
+      return;
+    }
+
+    const ws = new WsCtor(wsUrl);
+    let nextId = 1;
+    const pending = new Map();
+    let settled = false;
+
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        try { ws.close(); } catch {}
+        reject(new Error('CDP WebSocket connect timeout'));
+      }
+    }, timeoutMs);
+
+    ws.addEventListener('open', () => {
+      settled = true;
+      clearTimeout(timer);
+      resolve({
+        send(method, params = {}) {
+          const id = nextId++;
+          return new Promise((res, rej) => {
+            const cmdTimer = setTimeout(() => {
+              pending.delete(id);
+              rej(new Error(`CDP command timeout: ${method}`));
+            }, timeoutMs);
+            pending.set(id, { resolve: res, reject: rej, timer: cmdTimer });
+            ws.send(JSON.stringify({ id, method, params }));
+          });
+        },
+        async evaluate(expression) {
+          const result = await this.send('Runtime.evaluate', {
+            expression,
+            awaitPromise: true,
+            returnByValue: true,
+          });
+          if (result?.exceptionDetails) {
+            throw new Error(result.exceptionDetails.text || 'CDP evaluate exception');
+          }
+          return result?.result?.value;
+        },
+        close() {
+          try { ws.close(); } catch {}
+        },
+      });
+    });
+
+    ws.addEventListener('message', (evt) => {
+      let msg;
+      try {
+        msg = JSON.parse(evt.data);
+      } catch {
+        return;
+      }
+      if (!msg.id || !pending.has(msg.id)) return;
+      const entry = pending.get(msg.id);
+      pending.delete(msg.id);
+      clearTimeout(entry.timer);
+      if (msg.error) entry.reject(new Error(msg.error.message || 'CDP error'));
+      else entry.resolve(msg.result);
+    });
+
+    ws.addEventListener('error', () => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        reject(new Error('CDP WebSocket error'));
+      }
+    });
+
+    ws.addEventListener('close', () => {
+      for (const entry of pending.values()) {
+        clearTimeout(entry.timer);
+        entry.reject(new Error('CDP WebSocket closed'));
+      }
+      pending.clear();
+    });
+  });
+}
+
+const INSPECT_COMPOSER_SCRIPT = `(() => {
+  const selectors = [
+    '[data-testid="agent-input-box"] [data-lexical-editor="true"]',
+    '[contenteditable="true"]',
+    'textarea'
+  ];
+  for (const sel of selectors) {
+    const nodes = Array.from(document.querySelectorAll(sel));
+    for (const el of nodes) {
+      const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : { width: 1, height: 1 };
+      if (rect.width === 0 && rect.height === 0) continue;
+      const text = ('value' in el && typeof el.value === 'string') ? el.value : (el.innerText || el.textContent || '');
+      if (text.trim().length > 0) {
+        return { found: true, selector: sel, nonEmpty: true, textLength: text.trim().length };
+      }
+      return { found: true, selector: sel, nonEmpty: false, textLength: 0 };
+    }
+  }
+  return { found: false, selector: null, nonEmpty: false, textLength: 0 };
+})()`;
+
+function buildSubmitCompactScript(selector) {
+  return `(() => {
+    const el = document.querySelector(${JSON.stringify(selector)});
+    if (!el) return { ok: false, reason: 'composer_missing' };
+    el.focus();
+    const current = ('value' in el && typeof el.value === 'string') ? el.value : (el.innerText || el.textContent || '');
+    if (current.trim().length > 0) return { ok: false, reason: 'composer_not_empty' };
+    if ('value' in el && typeof el.value === 'string') {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+      if (setter) setter.call(el, '/compact');
+      else el.value = '/compact';
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    } else {
+      document.execCommand('insertText', false, '/compact');
+    }
+    el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+    el.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+    return { ok: true };
+  })()`;
+}
+
+/**
+ * Tier 1B CDP `/compact` injector with file lock, RUN_STATE_IDLE guard, and non-empty composer protection.
+ */
+export async function executeTier1bCdp({
+  conversationId,
+  devToolsPort,
+  cdpImpl,
+  lockPath,
+  getRunState,
+  pollCheckpoint,
+  env = process.env,
+  homeDir = homedir(),
+  fetchImpl = globalThis.fetch,
+  timeoutMs = 15000,
+} = {}) {
+  const resolvedLockPath = lockPath || join(resolvePluginDataDir({ homeDir, env }), 'cdp.lock');
+  if (!acquireCdpLock(resolvedLockPath)) {
+    return { ok: false, tier: 'tier1b', skippedReason: 'cdp_lock_busy' };
+  }
+
+  let session = null;
+  try {
+    // Guard 1: Conversation must be RUN_STATE_IDLE
+    let runState = '';
+    if (typeof getRunState === 'function') {
+      runState = String((await getRunState(conversationId)) || '');
+    } else {
+      const probed = await probeChannels({ homeDir, env, fetchImpl });
+      const lsAddr = probed.lsAddress;
+      const csrf = String(env?.ANTIGRAVITY_CSRF_TOKEN || '').trim() || readLiveHubDaemons(homeDir)[0]?.csrfToken || '';
+      if (lsAddr && csrf && conversationId) {
+        try {
+          const resp = await callLsJson(lsAddr, csrf, 'GetConversation', { conversationId }, fetchImpl);
+          runState = String(resp?.data?.state?.runState || '');
+        } catch {
+          runState = '';
+        }
+      }
+    }
+
+    if (runState !== 'RUN_STATE_IDLE') {
+      return { ok: false, tier: 'tier1b', skippedReason: runState ? 'not_idle' : 'run_state_unknown', runState };
+    }
+
+    // Guard 2: Connect CDP or injected cdpImpl
+    if (cdpImpl) {
+      session = typeof cdpImpl === 'function'
+        ? await cdpImpl({ conversationId, devToolsPort })
+        : cdpImpl;
+    } else {
+      if (!devToolsPort) {
+        return { ok: false, tier: 'tier1b', skippedReason: 'no_devtools_port' };
+      }
+      const listRes = await fetchImpl(`http://127.0.0.1:${devToolsPort}/json/list`, {
+        signal: AbortSignal.timeout(3500),
+      });
+      if (!listRes?.ok) {
+        return { ok: false, tier: 'tier1b', skippedReason: 'cdp_list_failed' };
+      }
+      const targets = await listRes.json();
+      const pages = Array.isArray(targets)
+        ? targets.filter((t) => t?.type === 'page' && t?.webSocketDebuggerUrl && !String(t.url || '').startsWith('devtools://'))
+        : [];
+      const target =
+        pages.find((t) => conversationId && (String(t.url || '').includes(conversationId) || String(t.title || '').includes(conversationId))) ||
+        pages.find((t) => /workbench|antigravity/i.test(`${t.url || ''} ${t.title || ''}`)) ||
+        pages[0];
+
+      if (!target?.webSocketDebuggerUrl) {
+        return { ok: false, tier: 'tier1b', skippedReason: 'no_matching_cdp_target' };
+      }
+      session = await createWebSocketCdpSession(target.webSocketDebuggerUrl, Math.min(timeoutMs, 8000));
+    }
+
+    // Guard 3: Inspect composer; abort immediately if user has any draft text
+    let composerInfo;
+    if (typeof session?.inspectComposer === 'function') {
+      composerInfo = await session.inspectComposer();
+    } else if (typeof session?.evaluate === 'function') {
+      composerInfo = await session.evaluate(INSPECT_COMPOSER_SCRIPT);
+    } else {
+      return { ok: false, tier: 'tier1b', skippedReason: 'cdp_session_invalid' };
+    }
+
+    if (composerInfo?.nonEmpty || (typeof composerInfo?.text === 'string' && composerInfo.text.trim().length > 0)) {
+      return { ok: false, tier: 'tier1b', skippedReason: 'composer_not_empty' };
+    }
+    if (composerInfo && composerInfo.found === false) {
+      return { ok: false, tier: 'tier1b', skippedReason: 'composer_not_found' };
+    }
+
+    // Step 4: Submit /compact
+    let submitRes;
+    if (typeof session?.submitCompact === 'function') {
+      submitRes = await session.submitCompact('/compact');
+    } else {
+      const sel = composerInfo?.selector || '[data-testid="agent-input-box"] [data-lexical-editor="true"]';
+      submitRes = await session.evaluate(buildSubmitCompactScript(sel));
+    }
+
+    if (submitRes && submitRes.ok === false) {
+      return { ok: false, tier: 'tier1b', skippedReason: submitRes.reason || 'submit_failed' };
+    }
+
+    // Poll for checkpoint completion if hook supplied
+    let checkpointAdvanced = false;
+    if (typeof pollCheckpoint === 'function') {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() <= deadline) {
+        if (await pollCheckpoint()) {
+          checkpointAdvanced = true;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 250));
+      }
+    }
+
+    return { ok: true, tier: 'tier1b', command: '/compact', checkpointAdvanced };
+  } catch (err) {
+    return { ok: false, tier: 'tier1b', error: err?.message || String(err) };
+  } finally {
+    try {
+      await session?.close?.();
+    } catch {
+      // Ignore close errors
+    }
+    releaseCdpLock(resolvedLockPath);
+  }
+}
+
+function writeJsonAtomic(filePath, data) {
+  mkdirSync(dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  writeFileSync(tmpPath, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
+  renameSync(tmpPath, filePath);
+}
+
+/**
+ * Tier 2 seamless handoff: creates continuation conversation with capsule brief and tags old conversation.
+ */
+export async function executeTier2Handoff({
+  conversationId,
+  artifactDir = '',
+  cwd = '',
+  capsule,
+  policy = DEFAULT_POLICY,
+  title = '',
+  model = '',
+  projectId = '',
+  environmentId = '',
+  consecutiveCount = 1,
+  env = process.env,
+  homeDir = homedir(),
+  pluginDataDir,
+  fetchImpl = globalThis.fetch,
+} = {}) {
+  let lsAddress = String(env?.ANTIGRAVITY_LS_ADDRESS || '').trim();
+  let csrfToken = String(env?.ANTIGRAVITY_CSRF_TOKEN || '').trim();
+  if (!lsAddress || !csrfToken) {
+    const hubs = readLiveHubDaemons(homeDir);
+    if (hubs.length > 0) {
+      if (!lsAddress) lsAddress = hubs[0].lsAddress;
+      if (!csrfToken) csrfToken = hubs[0].csrfToken;
+    }
+  }
+
+  if (!lsAddress || !csrfToken) {
+    return { ok: false, tier: 'tier2', error: 'ls_unavailable' };
+  }
+
+  const oldIdShort = String(conversationId || '').slice(0, 8) || 'session';
+  const baseTitle = String(title || '').replace(/\s*\[续\s*#\d+\]\s*$/u, '').trim() || `Session ${oldIdShort}`;
+  const nextTitle = `${baseTitle} [续 #${consecutiveCount}]`;
+  const handoffBrief = formatHydrateMessage(capsule) || `Continuation from ${conversationId || oldIdShort}.`;
+
+  const createBody = {
+    title: nextTitle,
+    tags: ['auto-compacted', `from:${oldIdShort}`],
+    prompt: [{ text: handoffBrief }],
+    ...(projectId ? { projectId } : {}),
+    ...(environmentId ? { environmentId } : {}),
+    ...(model ? { model } : {}),
+  };
+
+  let createResp;
+  try {
+    createResp = await callLsJson(lsAddress, csrfToken, 'CreateConversation', createBody, fetchImpl);
+  } catch (err) {
+    return { ok: false, tier: 'tier2', error: err?.message || 'create_conversation_failed' };
+  }
+
+  if (!createResp.ok) {
+    return { ok: false, tier: 'tier2', status: createResp.status, error: 'create_conversation_rejected' };
+  }
+
+  const newConversationId = createResp.data?.conversation?.id || '';
+
+  let updateOk = true;
+  if (conversationId) {
+    try {
+      const updResp = await callLsJson(
+        lsAddress,
+        csrfToken,
+        'UpdateConversation',
+        {
+          conversationId,
+          annotations: {
+            tags: ['compacted-handoff'],
+            archived: Boolean(policy?.archiveOnHandoff),
+          },
+        },
+        fetchImpl
+      );
+      updateOk = Boolean(updResp.ok);
+    } catch {
+      updateOk = false;
+    }
+  }
+
+  const dataDir = pluginDataDir || resolvePluginDataDir({ homeDir, env });
+  const pendingFile = join(dataDir, 'pending-handoffs.json');
+  let pending = [];
+  if (existsSync(pendingFile)) {
+    try {
+      const parsed = JSON.parse(readFileSync(pendingFile, 'utf8'));
+      if (Array.isArray(parsed)) pending = parsed;
+    } catch {
+      pending = [];
+    }
+  }
+  pending.push({
+    fromConversationId: conversationId || '',
+    toConversationId: newConversationId,
+    title: nextTitle,
+    cwd,
+    artifactDir,
+    createdAtMs: Date.now(),
+  });
+  writeJsonAtomic(pendingFile, pending.slice(-50));
+
+  return {
+    ok: true,
+    tier: 'tier2',
+    newConversationId,
+    title: nextTitle,
+    oldConversationTagged: updateOk,
+    pendingFile,
+  };
+}
+
+export function buildTier3Notice({ telemetry, capsule, reason = 'manual_assist' } = {}) {
+  const pct = Number(telemetry?.usedPct || 0).toFixed(1);
+  const tokens = capsule?.estimatedTokens ?? 0;
+  const inlineMarkdown =
+    `> **AGY Auto Compact (${reason})**: 上下文水位已达 **${pct}%**` +
+    (tokens > 0 ? `，状态胶囊已冻结（~${tokens} tokens）` : '') +
+    `。请执行 \`/compact\` 或在新对话继续任务。`;
+  return {
+    ok: true,
+    tier: 'tier3',
+    reason,
+    inlineMarkdown,
+  };
+}
+
+/**
+ * Three-tier compaction orchestrator with automatic fallback and user-draft protection.
+ */
+export async function executeCompaction({
+  conversationId,
+  artifactDir = '',
+  cwd = '',
+  telemetry = {},
+  state = {},
+  policy = DEFAULT_POLICY,
+  capsule,
+  title = '',
+  model = '',
+  projectId = '',
+  environmentId = '',
+  env = process.env,
+  homeDir = homedir(),
+  appDataDir,
+  pluginDataDir,
+  fetchImpl = globalThis.fetch,
+  cdpImpl,
+  getRunState,
+  pollCheckpoint,
+  lockPath,
+} = {}) {
+  const p = { ...DEFAULT_POLICY, ...(policy || {}) };
+  const consecutiveCount = (Number(state?.consecutiveCompactions) || 0) + 1;
+  const compressibleOk =
+    telemetry?.compressibleRatio === null ||
+    telemetry?.compressibleRatio === undefined ||
+    Number(telemetry.compressibleRatio) >= p.minCompressibleRatio;
+
+  if (p.mode === 'assist') {
+    return buildTier3Notice({ telemetry, capsule, reason: 'assist_mode' });
+  }
+
+  const forceHandoff =
+    p.mode === 'handoff' ||
+    (Number(state?.consecutiveCompactions) || 0) >= p.maxConsecutiveCompactions ||
+    !compressibleOk;
+
+  if (forceHandoff) {
+    const t2 = await executeTier2Handoff({
+      conversationId,
+      artifactDir,
+      cwd,
+      capsule,
+      policy: p,
+      title,
+      model,
+      projectId,
+      environmentId,
+      consecutiveCount,
+      env,
+      homeDir,
+      pluginDataDir,
+      fetchImpl,
+    });
+    if (t2.ok) return t2;
+    return buildTier3Notice({
+      telemetry,
+      capsule,
+      reason: !compressibleOk ? 'low_compressible_ratio' : 'handoff_ls_unavailable',
+    });
+  }
+
+  const probe = await probeChannels({ homeDir, appDataDir, env, fetchImpl });
+
+  // Tier 1A hook (reserved; currently false)
+  if (probe.tier1aAvailable) {
+    // Future native LS compact RPC
+  }
+
+  // Tier 1B CDP
+  if (probe.tier1bAvailable || cdpImpl) {
+    const t1b = await executeTier1bCdp({
+      conversationId,
+      devToolsPort: probe.devToolsPort,
+      cdpImpl,
+      lockPath,
+      getRunState,
+      pollCheckpoint,
+      env,
+      homeDir,
+      fetchImpl,
+    });
+    if (t1b.skippedReason === 'composer_not_empty') {
+      // Never overwrite or bypass a user's active draft with Tier 2 handoff
+      return buildTier3Notice({ telemetry, capsule, reason: 'composer_not_empty' });
+    }
+    if (t1b.ok) return t1b;
+  }
+
+  // Tier 2 Handoff fallback
+  if (probe.tier2Available) {
+    const t2 = await executeTier2Handoff({
+      conversationId,
+      artifactDir,
+      cwd,
+      capsule,
+      policy: p,
+      title,
+      model,
+      projectId,
+      environmentId,
+      consecutiveCount,
+      env,
+      homeDir,
+      pluginDataDir,
+      fetchImpl,
+    });
+    if (t2.ok) return t2;
+  }
+
+  // Tier 3 zero-token inline notice fallback
+  return buildTier3Notice({ telemetry, capsule, reason: 'fallback_notice' });
+}

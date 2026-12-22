@@ -1,0 +1,12 @@
+{
+  "name": "agy-auto-compact",
+  "displayName": "AGY Auto Compact",
+  "version": "1.0.0",
+  "description": "Watermark-driven automatic context compaction, structured capsule hydration, and seamless conversation handoff for Antigravity.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "/auto-compact 查看当前上下文水位与压缩策略",
+    "使用 compact_pin_fact 固定当前架构约束与关键决策",
+    "生成交接胶囊并执行上下文压缩检查"
+  ]
+}

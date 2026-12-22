@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "agy-auto-compact_capsule": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/mcp/server.mjs"
+      ],
+      "env": {
+        "AUTO_COMPACT_PLUGIN_DATA": "${PLUGIN_DATA}"
+      }
+    }
+  }
+}

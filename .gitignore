@@ -1,0 +1,39 @@
+# Runtime state & sidecar data
+.data/
+data/
+scratch/
+policy.json
+state.json
+daemon-runtime.json
+pending-handoffs.json
+compact_capsule.json
+.auto_compact_state.json
+*.lock
+*.lck
+
+# Logs, temporary & backup files
+*.log
+*.tmp
+*.tmp.*
+*.bak
+*.bak-*
+
+# Local SQLite databases
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+
+# Dependencies & secrets
+node_modules/
+.env
+.env.*
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.swo
