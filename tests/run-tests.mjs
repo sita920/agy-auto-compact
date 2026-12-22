@@ -995,6 +995,156 @@ test('11. Sidecar ANTIGRAVITY_SIDECAR_WEB_PORT binding, /preload.js, sendJson gu
   }
 });
 
+test('12. Tier 2 handoff auto-rebinds active gemini-web-workflow thread via hub-runtime.json', async () => {
+  const tmp = mkdtempSync(join(os.tmpdir(), 'agy-ac-workflow-rebind-'));
+  const oldCid = 'old-wf-conv-1111-2222-3333-444444444444';
+  const newCid = 'new-wf-conv-5555-6666-7777-888888888888';
+  const hubToken = 'test-workflow-token-abcdef0123456789';
+  const hubRequests = [];
+
+  const lsSrv = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      if (req.url?.endsWith('/CreateConversation')) {
+        res.end(JSON.stringify({ conversation: { id: newCid } }));
+      } else {
+        res.end(JSON.stringify({ ok: true }));
+      }
+    });
+  });
+
+  const hubSrv = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => {
+      const tokenHeader = req.headers['x-workflow-token'];
+      if (tokenHeader !== hubToken) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'unauthorized' }));
+        return;
+      }
+      hubRequests.push({
+        method: req.method,
+        url: req.url,
+        body: body ? JSON.parse(body) : null,
+      });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      if (req.method === 'GET' && req.url?.startsWith('/api/threads?')) {
+        res.end(
+          JSON.stringify({
+            ok: true,
+            threads: [
+              {
+                id: 'thread-completed-old',
+                agyConversationId: oldCid,
+                webChatPath: '/app/completed-chat',
+                status: 'completed',
+                updatedAt: '2026-12-22T01:00:00.000Z',
+              },
+              {
+                id: 'thread-active-01',
+                agyConversationId: oldCid,
+                webChatPath: '/app/live-web-chat',
+                status: 'active',
+                updatedAt: '2026-12-22T05:00:00.000Z',
+              },
+            ],
+          })
+        );
+        return;
+      }
+      if (req.method === 'POST' && req.url === '/api/threads/link-agy') {
+        const parsed = body ? JSON.parse(body) : {};
+        res.end(
+          JSON.stringify({
+            ok: true,
+            thread: {
+              id: parsed.threadId,
+              agyConversationId: parsed.agyConversationId,
+              webChatPath: parsed.webChatPath,
+            },
+          })
+        );
+        return;
+      }
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false }));
+    });
+  });
+
+  try {
+    await new Promise((r) => lsSrv.listen(0, '127.0.0.1', r));
+    await new Promise((r) => hubSrv.listen(0, '127.0.0.1', r));
+    const lsPort = lsSrv.address().port;
+    const hubPort = hubSrv.address().port;
+
+    const wfDataDir = join(tmp, '.gemini', 'config', 'plugins', 'gemini-web-workflow', '.data');
+    mkdirSync(wfDataDir, { recursive: true });
+    writeFileSync(
+      join(wfDataDir, 'hub-runtime.json'),
+      JSON.stringify({ host: '127.0.0.1', port: hubPort, token: hubToken, pid: process.pid }),
+      'utf8'
+    );
+
+    const res = await executeTier2Handoff({
+      conversationId: oldCid,
+      cwd: tmp,
+      title: 'Workflow Paired Session',
+      capsule: { pinnedFacts: ['keep web paired'] },
+      homeDir: tmp,
+      pluginDataDir: join(tmp, 'plugin-data'),
+      env: {
+        ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${lsPort}`,
+        ANTIGRAVITY_CSRF_TOKEN: 'csrf-test-token',
+      },
+    });
+
+    assert.equal(res.ok, true);
+    assert.equal(res.tier, 'tier2');
+    assert.equal(res.newConversationId, newCid);
+    assert.equal(res.workflowRebound, true);
+    assert.deepEqual(res.workflowRebind.threadIds, ['thread-active-01']);
+
+    assert.equal(hubRequests.length, 2);
+    assert.equal(hubRequests[0].method, 'GET');
+    assert.ok(hubRequests[0].url.includes(`agyConversationId=${encodeURIComponent(oldCid)}`));
+    assert.equal(hubRequests[1].method, 'POST');
+    assert.equal(hubRequests[1].url, '/api/threads/link-agy');
+    assert.equal(hubRequests[1].body.threadId, 'thread-active-01');
+    assert.equal(hubRequests[1].body.agyConversationId, newCid);
+    assert.equal(hubRequests[1].body.webChatPath, '/app/live-web-chat');
+    assert.notEqual(hubRequests[1].body.createNew, true);
+
+    // Graceful degradation when hub-runtime.json is absent: Tier 2 still succeeds cleanly
+    const noHubTmp = mkdtempSync(join(os.tmpdir(), 'agy-ac-workflow-nohub-'));
+    try {
+      const noHubRes = await executeTier2Handoff({
+        conversationId: oldCid,
+        cwd: noHubTmp,
+        title: 'Standalone Session',
+        capsule: { pinnedFacts: [] },
+        homeDir: noHubTmp,
+        pluginDataDir: join(noHubTmp, 'plugin-data'),
+        env: {
+          ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${lsPort}`,
+          ANTIGRAVITY_CSRF_TOKEN: 'csrf-test-token',
+        },
+      });
+      assert.equal(noHubRes.ok, true);
+      assert.equal(noHubRes.workflowRebound, false);
+      assert.equal(noHubRes.workflowRebind.reason, 'hub_not_running');
+    } finally {
+      rmSync(noHubTmp, { recursive: true, force: true });
+    }
+  } finally {
+    await new Promise((r) => lsSrv.close(r));
+    await new Promise((r) => hubSrv.close(r));
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

@@ -511,6 +511,152 @@ function writeJsonAtomic(filePath, data) {
   renameSync(tmpPath, filePath);
 }
 
+function readWorkflowHubRuntime({ homeDir = homedir(), env = process.env } = {}) {
+  const candidates = [];
+  const envDataDir = String(env?.GEMINI_WEB_WORKFLOW_DATA_DIR || '').trim();
+  if (envDataDir && !envDataDir.includes('${')) {
+    candidates.push(join(envDataDir, 'hub-runtime.json'));
+  }
+  candidates.push(
+    join(homeDir, '.gemini', 'config', 'plugins', 'gemini-web-workflow', '.data', 'hub-runtime.json')
+  );
+
+  for (const runtimePath of candidates) {
+    if (!existsSync(runtimePath)) continue;
+    try {
+      const parsed = JSON.parse(readFileSync(runtimePath, 'utf8'));
+      const port = Number(parsed?.port || 0);
+      const token = String(parsed?.token || '').trim();
+      const pid = Number(parsed?.pid || 0);
+      const rawHost = String(parsed?.host || '127.0.0.1').trim();
+      const host = /^(127\.0\.0\.1|localhost|\[::1\])$/i.test(rawHost) ? rawHost : '127.0.0.1';
+      if (!Number.isInteger(port) || port <= 0 || port > 65535 || !token) continue;
+      if (pid > 0 && !isPidAlive(pid)) continue;
+      return { host, port, token, pid, runtimePath };
+    } catch {
+      // Ignore corrupt or transient hub-runtime.json
+    }
+  }
+  return null;
+}
+
+/**
+ * Best-effort in-place rebind of active gemini-web-workflow threads from oldConversationId
+ * to newConversationId so Web <-> AGY pairing, inbox, and leases stay intact across Tier 2 handoff.
+ */
+export async function rebindWorkflowHubThread({
+  oldConversationId,
+  newConversationId,
+  homeDir = homedir(),
+  env = process.env,
+  fetchImpl = globalThis.fetch,
+} = {}) {
+  const oldId = String(oldConversationId || '').trim();
+  const newId = String(newConversationId || '').trim();
+  if (!oldId || !newId || oldId === newId) {
+    return { attempted: false, rebound: false, threadIds: [], reason: 'missing_conversation_id' };
+  }
+  if (typeof fetchImpl !== 'function') {
+    return { attempted: false, rebound: false, threadIds: [], reason: 'fetch_unavailable' };
+  }
+
+  const runtime = readWorkflowHubRuntime({ homeDir, env });
+  if (!runtime) {
+    return { attempted: false, rebound: false, threadIds: [], reason: 'hub_not_running' };
+  }
+
+  const baseUrl = `http://${runtime.host}:${runtime.port}`;
+  const authHeaders = { 'X-Workflow-Token': runtime.token };
+
+  let threadsResp;
+  try {
+    threadsResp = await fetchImpl(
+      `${baseUrl}/api/threads?agyConversationId=${encodeURIComponent(oldId)}`,
+      {
+        method: 'GET',
+        headers: authHeaders,
+        signal: AbortSignal.timeout(2500),
+      }
+    );
+  } catch (err) {
+    return {
+      attempted: true,
+      rebound: false,
+      threadIds: [],
+      reason: err?.message || 'hub_query_failed',
+    };
+  }
+
+  if (!threadsResp?.ok) {
+    return {
+      attempted: true,
+      rebound: false,
+      threadIds: [],
+      reason: `hub_query_http_${threadsResp?.status || 0}`,
+    };
+  }
+
+  let threadsData = null;
+  try {
+    threadsData = await threadsResp.json();
+  } catch {
+    return { attempted: true, rebound: false, threadIds: [], reason: 'hub_query_invalid_json' };
+  }
+
+  const activeThreads = (Array.isArray(threadsData?.threads) ? threadsData.threads : [])
+    .filter(
+      (t) =>
+        t &&
+        String(t.id || '').trim() &&
+        String(t.agyConversationId || '').trim() === oldId &&
+        String(t.status || 'active').toLowerCase() !== 'completed'
+    )
+    .sort(
+      (a, b) =>
+        (Date.parse(b.updatedAt || b.createdAt || '') || 0) -
+        (Date.parse(a.updatedAt || a.createdAt || '') || 0)
+    );
+
+  if (activeThreads.length === 0) {
+    return { attempted: true, rebound: false, threadIds: [], reason: 'no_active_thread' };
+  }
+
+  const reboundThreadIds = [];
+  let lastError = '';
+  for (const thread of activeThreads) {
+    try {
+      const linkResp = await fetchImpl(`${baseUrl}/api/threads/link-agy`, {
+        method: 'POST',
+        headers: {
+          ...authHeaders,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          threadId: thread.id,
+          agyConversationId: newId,
+          ...(thread.webChatPath ? { webChatPath: thread.webChatPath } : {}),
+          force: true,
+        }),
+        signal: AbortSignal.timeout(2500),
+      });
+      if (linkResp?.ok) {
+        reboundThreadIds.push(thread.id);
+      } else {
+        lastError = `hub_link_http_${linkResp?.status || 0}`;
+      }
+    } catch (err) {
+      lastError = err?.message || 'hub_link_failed';
+    }
+  }
+
+  return {
+    attempted: true,
+    rebound: reboundThreadIds.length > 0,
+    threadIds: reboundThreadIds,
+    ...(reboundThreadIds.length === 0 && lastError ? { reason: lastError } : {}),
+  };
+}
+
 /**
  * Tier 2 seamless handoff: creates continuation conversation with capsule brief and tags old conversation.
  */
@@ -593,6 +739,26 @@ export async function executeTier2Handoff({
     }
   }
 
+  let workflowRebind = { attempted: false, rebound: false, threadIds: [], reason: 'skipped' };
+  if (conversationId && newConversationId) {
+    try {
+      workflowRebind = await rebindWorkflowHubThread({
+        oldConversationId: conversationId,
+        newConversationId,
+        homeDir,
+        env,
+        fetchImpl,
+      });
+    } catch (err) {
+      workflowRebind = {
+        attempted: true,
+        rebound: false,
+        threadIds: [],
+        reason: err?.message || 'rebind_error',
+      };
+    }
+  }
+
   const dataDir = pluginDataDir || resolvePluginDataDir({ homeDir, env });
   const pendingFile = join(dataDir, 'pending-handoffs.json');
   let pending = [];
@@ -610,6 +776,8 @@ export async function executeTier2Handoff({
     title: nextTitle,
     cwd,
     artifactDir,
+    workflowRebound: Boolean(workflowRebind.rebound),
+    workflowThreadIds: workflowRebind.threadIds || [],
     createdAtMs: Date.now(),
   });
   writeJsonAtomic(pendingFile, pending.slice(-50));
@@ -620,6 +788,8 @@ export async function executeTier2Handoff({
     newConversationId,
     title: nextTitle,
     oldConversationTagged: updateOk,
+    workflowRebound: Boolean(workflowRebind.rebound),
+    workflowRebind,
     pendingFile,
   };
 }
