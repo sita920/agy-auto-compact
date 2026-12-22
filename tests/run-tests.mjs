@@ -36,7 +36,7 @@ const { evaluatePreInvocation } = await import(
 const { evaluateStop } = await import(
   pathToFileURL(join(PLUGIN_ROOT, 'hooks', 'stop.mjs')).href
 );
-const { buildCapsule, estimateTokens } = await import(
+const { buildCapsule, estimateTokens, extractCleanUserIntent } = await import(
   pathToFileURL(join(PLUGIN_ROOT, 'sidecars', 'daemon', 'capsule-builder.mjs')).href
 );
 const { evaluatePolicy, recordCompactionOutcome } = await import(
@@ -1141,6 +1141,52 @@ test('12. Tier 2 handoff auto-rebinds active gemini-web-workflow thread via hub-
   } finally {
     await new Promise((r) => lsSrv.close(r));
     await new Promise((r) => hubSrv.close(r));
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('13. extractCleanUserIntent & scanTranscript strip USER_REQUEST, ADDITIONAL_METADATA, and SKILL noise', async () => {
+  const tmp = makeTempWorkspace('agy-intent-');
+  try {
+    const artDir = join(tmp, 'art');
+    const wrapped = [
+      '<USER_REQUEST>实际需求：修复 capsule-builder 用户意图清洗逻辑</USER_REQUEST>',
+      '<ADDITIONAL_METADATA>',
+      'workspace: /tmp/demo',
+      '<SKILL>大段展开的技能说明与工作流规范内容……</SKILL>',
+      '</ADDITIONAL_METADATA>',
+    ].join('\n');
+
+    assert.equal(
+      extractCleanUserIntent(wrapped),
+      '实际需求：修复 capsule-builder 用户意图清洗逻辑'
+    );
+
+    const truncatedMeta = '<USER_REQUEST>第一行需求</USER_REQUEST>\n<ADDITIONAL_METADATA>未闭合的尾部元数据';
+    assert.equal(extractCleanUserIntent(truncatedMeta), '第一行需求');
+
+    const emptyAfterStrip = '<ADDITIONAL_METADATA>only metadata<SKILL>skill body</SKILL></ADDITIONAL_METADATA>';
+    assert.equal(extractCleanUserIntent(emptyAfterStrip), '');
+
+    writeTranscriptLines(artDir, [
+      JSON.stringify({ type: 'USER_INPUT', source: 'USER', content: emptyAfterStrip }),
+      JSON.stringify({ type: 'USER_INPUT', source: 'USER', content: wrapped }),
+    ]);
+
+    const capsule = buildCapsule({
+      conversationId: 'conv-intent-clean',
+      artifactDir: artDir,
+      cwd: tmp,
+      state: {},
+    });
+
+    assert.deepEqual(capsule.recentUserIntents, ['实际需求：修复 capsule-builder 用户意图清洗逻辑']);
+    const serialized = JSON.stringify(capsule.recentUserIntents);
+    assert.ok(!serialized.includes('<USER_REQUEST>'));
+    assert.ok(!serialized.includes('<ADDITIONAL_METADATA>'));
+    assert.ok(!serialized.includes('<SKILL>'));
+    assert.ok(!serialized.includes('大段展开'));
+  } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
 });

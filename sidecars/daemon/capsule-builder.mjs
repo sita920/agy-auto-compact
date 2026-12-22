@@ -24,6 +24,27 @@ function truncateText(text, maxChars) {
   return s.length <= maxChars ? s : `${s.slice(0, Math.max(1, maxChars - 1))}…`;
 }
 
+/**
+ * Extract clean user intent by unwrapping `<USER_REQUEST>` and stripping metadata/skill noise.
+ */
+export function extractCleanUserIntent(raw) {
+  if (typeof raw !== 'string' || !raw) return '';
+  let text = raw;
+  const userReqMatches = [...text.matchAll(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/gi)];
+  if (userReqMatches.length > 0) {
+    text = userReqMatches.map((m) => m[1]).join('\n');
+  }
+  text = text
+    .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, ' ')
+    .replace(/<SKILL>[\s\S]*?<\/SKILL>/gi, ' ')
+    .replace(/<ADDITIONAL_METADATA>[\s\S]*$/gi, ' ')
+    .replace(/<SKILL>[\s\S]*$/gi, ' ')
+    .replace(/<\/?USER_REQUEST>/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return text;
+}
+
 function readGitLines(cwd, args, timeoutMs) {
   if (!cwd || !existsSync(cwd)) return null;
   try {
@@ -119,10 +140,12 @@ function scanTranscript(artifactDir) {
       intents.length < 3 &&
       (source === 'USER' || type === 'USER_INPUT') &&
       type !== 'SYSTEM_MESSAGE' &&
-      text &&
-      !SYSTEM_NOISE_RE.test(text)
+      text
     ) {
-      intents.push(truncateText(text, 360));
+      const cleaned = extractCleanUserIntent(text);
+      if (cleaned && !SYSTEM_NOISE_RE.test(cleaned)) {
+        intents.push(truncateText(cleaned, 360));
+      }
     }
 
     if (errors.length < 5) {
