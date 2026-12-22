@@ -216,18 +216,18 @@ test('2. Strict ProtoJSON output contract for SessionStart, PreInvocation, Stop'
 
     // Tier 3 pendingInlineNotice -> systemMessage: "" + metadata.user_markdown
     const state = readConvState(artDir, 'conv-proto-1');
-    state.pendingInlineNotice = '> **AGY Auto Compact**: Context at 78%';
+    state.pendingInlineNotice = '> **AGY Auto Compact**: Context at 58%';
     writeConvStateAtomic(artDir, 'conv-proto-1', state);
 
     const preTier3 = await evaluatePreInvocation(
       { conversationId: 'conv-proto-1', artifactDirectoryPath: artDir },
-      { pluginDataDir: dataDir, getTelemetry: () => ({ usedPct: 78 }) }
+      { pluginDataDir: dataDir, getTelemetry: () => ({ usedPct: 58 }) }
     );
     assertPreInvocationContract(preTier3);
     assert.equal(preTier3.injectSteps[0].systemMessage.systemMessage, '');
     assert.equal(
       preTier3.injectSteps[0].systemMessage.metadata.user_markdown,
-      '> **AGY Auto Compact**: Context at 78%'
+      '> **AGY Auto Compact**: Context at 58%'
     );
     assert.deepEqual(Object.keys(preTier3.injectSteps[0].systemMessage).sort(), [
       'metadata',
@@ -236,7 +236,7 @@ test('2. Strict ProtoJSON output contract for SessionStart, PreInvocation, Stop'
 
     const preAfterTier3 = await evaluatePreInvocation(
       { conversationId: 'conv-proto-1', artifactDirectoryPath: artDir },
-      { pluginDataDir: dataDir, getTelemetry: () => ({ usedPct: 78 }) }
+      { pluginDataDir: dataDir, getTelemetry: () => ({ usedPct: 58 }) }
     );
     assert.deepEqual(preAfterTier3, {});
 
@@ -356,37 +356,37 @@ test('4. Steady-state 0-injection idempotency & HARD_GUARD hysteresis', async ()
     const deps = { pluginDataDir: dataDir, getTelemetry: () => ({ usedPct: pct }) };
     const input = { conversationId: 'conv-hg', artifactDirectoryPath: artDir };
 
-    // Steady-state NORMAL / PREPARE / COMPACT_DUE (<88%) -> {}
-    for (const val of [40, 60, 80, 87.9]) {
+    // Steady-state NORMAL / PREPARE / COMPACT_DUE (<65%) -> {}
+    for (const val of [30, 45, 55, 64.9]) {
       pct = val;
       assert.deepEqual(await evaluatePreInvocation(input, deps), {});
     }
 
-    // First transition >= 88% -> fires ONCE
-    pct = 88;
+    // First transition >= 65% -> fires ONCE
+    pct = 65;
     const first = await evaluatePreInvocation(input, deps);
     assertPreInvocationContract(first);
     assert.ok(first.injectSteps[0].systemMessage.systemMessage.includes('[AUTO-COMPACT HARD_GUARD]'));
 
-    // Subsequent turns >= 88% -> idempotent {}
-    pct = 90;
+    // Subsequent turns >= 65% -> idempotent {}
+    pct = 70;
     assert.deepEqual(await evaluatePreInvocation(input, deps), {});
-    pct = 94;
-    assert.deepEqual(await evaluatePreInvocation(input, deps), {});
-
-    // Drop to 84% (>= 88 - 5 = 83) -> stays inside hysteresis, no reset
-    pct = 84;
-    assert.deepEqual(await evaluatePreInvocation(input, deps), {});
-    pct = 89;
+    pct = 78;
     assert.deepEqual(await evaluatePreInvocation(input, deps), {});
 
-    // Drop below 83% -> resets hardGuardNotified
-    pct = 82.9;
+    // Drop to 61% (>= 65 - 5 = 60) -> stays inside hysteresis, no reset
+    pct = 61;
+    assert.deepEqual(await evaluatePreInvocation(input, deps), {});
+    pct = 66;
+    assert.deepEqual(await evaluatePreInvocation(input, deps), {});
+
+    // Drop below 60% -> resets hardGuardNotified
+    pct = 59.9;
     assert.deepEqual(await evaluatePreInvocation(input, deps), {});
     assert.equal(readConvState(artDir, 'conv-hg').hardGuardNotified, false);
 
-    // Rise back >= 88% -> fires ONCE again
-    pct = 88.5;
+    // Rise back >= 65% -> fires ONCE again
+    pct = 65.5;
     const second = await evaluatePreInvocation(input, deps);
     assertPreInvocationContract(second);
     assert.ok(second.injectSteps[0].systemMessage.systemMessage.includes('[AUTO-COMPACT HARD_GUARD]'));
@@ -428,7 +428,7 @@ test('5. Stop hook idle boundary guard & prepare/compact daemon notifications', 
     }
     assert.equal(calls.length, 0);
 
-    // PREPARE band -> /api/notify/prepare
+    // PREPARE band (40%..51.9%) -> /api/notify/prepare
     await evaluateStop(
       {
         conversationId: 'conv-stop',
@@ -438,7 +438,7 @@ test('5. Stop hook idle boundary guard & prepare/compact daemon notifications', 
       },
       {
         pluginDataDir: dataDir,
-        getTelemetry: () => ({ usedPct: 62, promptTokens: 120000 }),
+        getTelemetry: () => ({ usedPct: 45, promptTokens: 120000 }),
         notifyDaemon,
       }
     );
@@ -446,7 +446,7 @@ test('5. Stop hook idle boundary guard & prepare/compact daemon notifications', 
     assert.equal(calls[0].endpoint, '/api/notify/prepare');
     assert.equal(calls[0].payload.band, 'PREPARE');
 
-    // COMPACT_DUE band -> /api/notify/compact
+    // COMPACT_DUE band (>= 52%) -> /api/notify/compact
     await evaluateStop(
       {
         conversationId: 'conv-stop',
@@ -456,7 +456,7 @@ test('5. Stop hook idle boundary guard & prepare/compact daemon notifications', 
       },
       {
         pluginDataDir: dataDir,
-        getTelemetry: () => ({ usedPct: 78, promptTokens: 180000 }),
+        getTelemetry: () => ({ usedPct: 58, promptTokens: 180000 }),
         notifyDaemon,
       }
     );
@@ -468,11 +468,11 @@ test('5. Stop hook idle boundary guard & prepare/compact daemon notifications', 
   }
 });
 
-// 6. compressibleRatio < 0.30 suppresses in-place compaction + cooldown anti-loop
-test('6. compressibleRatio < 0.30 suppression & cooldown anti-loop guard', async () => {
+// 6. compressibleRatio < 0.25 suppresses in-place compaction + cooldown anti-loop + calibrated defaults
+test('6. compressibleRatio < 0.25 suppression, cooldown anti-loop & calibrated defaults', async () => {
   // Low compressibleRatio suppresses in-place compaction at COMPACT_DUE & HARD_GUARD
   const lowCompCompact = evaluatePolicy({
-    telemetry: { usedPct: 78, promptTokens: 160000, compressibleRatio: 0.24 },
+    telemetry: { usedPct: 58, promptTokens: 160000, compressibleRatio: 0.20 },
     state: {},
   });
   assert.equal(lowCompCompact.band, 'COMPACT_DUE');
@@ -481,26 +481,46 @@ test('6. compressibleRatio < 0.30 suppression & cooldown anti-loop guard', async
   assert.equal(lowCompCompact.reason, 'low_compressible_ratio');
 
   const lowCompHard = evaluatePolicy({
-    telemetry: { usedPct: 91, promptTokens: 182000, compressibleRatio: 0.15 },
+    telemetry: { usedPct: 70, promptTokens: 182000, compressibleRatio: 0.15 },
     state: {},
   });
   assert.equal(lowCompHard.band, 'HARD_GUARD');
   assert.equal(lowCompHard.allowInPlaceCompact, false);
   assert.equal(lowCompHard.preferHandoff, true);
 
-  // Cooldown anti-loop: < 10% drop -> low_drop_loop_guard + 10 min cooldown
+  // Absolute token trigger at 260k even when percentage is below 52% (e.g., 840k context window)
+  const absTokTrigger = evaluatePolicy({
+    telemetry: { usedPct: 31, promptTokens: 265000, compressibleRatio: 0.30 },
+    state: {},
+  });
+  assert.equal(absTokTrigger.band, 'COMPACT_DUE');
+  assert.equal(absTokTrigger.reason, 'max_absolute_prompt_tokens');
+
+  // maxConsecutiveCompactions = 5 (4 still in-place, 5 prefers handoff)
+  const fourComp = evaluatePolicy({
+    telemetry: { usedPct: 55, promptTokens: 180000, compressibleRatio: 0.45 },
+    state: { consecutiveCompactions: 4 },
+  });
+  assert.equal(fourComp.preferHandoff, false);
+  const fiveComp = evaluatePolicy({
+    telemetry: { usedPct: 55, promptTokens: 180000, compressibleRatio: 0.45 },
+    state: { consecutiveCompactions: 5 },
+  });
+  assert.equal(fiveComp.preferHandoff, true);
+
+  // Cooldown anti-loop: < 15% drop -> low_drop_loop_guard + 10 min cooldown
   const t0 = 1_700_000_000_000;
   const stateAfterLowDrop = recordCompactionOutcome(
     { consecutiveCompactions: 1 },
-    { beforePct: 80, afterPct: 74, nowMs: t0 }
+    { beforePct: 58, afterPct: 48, nowMs: t0 }
   );
   assert.equal(stateAfterLowDrop.cooldownReason, 'low_drop_loop_guard');
   assert.equal(stateAfterLowDrop.cooldownUntilMs, t0 + 600000);
   assert.equal(stateAfterLowDrop.consecutiveCompactions, 1); // did not increment
 
-  // Inside 10-min cooldown AND delta < 12% (74 -> 84) -> COOLDOWN
+  // Inside 10-min cooldown AND delta < 15% (48 -> 60) -> COOLDOWN
   const duringCooldown = evaluatePolicy({
-    telemetry: { usedPct: 84, promptTokens: 168000, compressibleRatio: 0.5 },
+    telemetry: { usedPct: 60, promptTokens: 168000, compressibleRatio: 0.5 },
     state: stateAfterLowDrop,
     nowMs: t0 + 300000,
   });
@@ -508,9 +528,9 @@ test('6. compressibleRatio < 0.30 suppression & cooldown anti-loop guard', async
   assert.equal(duringCooldown.shouldCompact, false);
   assert.equal(duringCooldown.shouldPrepare, false);
 
-  // Inside 10-min cooldown BUT delta >= 12% (74 -> 86) -> breaks cooldown
+  // Inside 10-min cooldown BUT delta >= 15% (48 -> 63) -> breaks cooldown
   const breakCooldown = evaluatePolicy({
-    telemetry: { usedPct: 86, promptTokens: 172000, compressibleRatio: 0.5 },
+    telemetry: { usedPct: 63, promptTokens: 172000, compressibleRatio: 0.5 },
     state: stateAfterLowDrop,
     nowMs: t0 + 300000,
   });
@@ -519,7 +539,7 @@ test('6. compressibleRatio < 0.30 suppression & cooldown anti-loop guard', async
 
   // After 10-min cooldown expires -> exits cooldown even with small delta
   const afterCooldown = evaluatePolicy({
-    telemetry: { usedPct: 78, promptTokens: 156000, compressibleRatio: 0.5 },
+    telemetry: { usedPct: 58, promptTokens: 156000, compressibleRatio: 0.5 },
     state: stateAfterLowDrop,
     nowMs: t0 + 600001,
   });
@@ -807,7 +827,7 @@ test('10. MCP server.mjs integration with real sibling modules & daemon', async 
         updatedAtMs: Date.now(),
         activeConversation: {
           cascadeId: cid,
-          usedPct: 79.5,
+          usedPct: 58.5,
           latestPromptTokens: 159000,
           isRunning: false,
           stepCount: 14,
@@ -875,7 +895,7 @@ test('10. MCP server.mjs integration with real sibling modules & daemon', async 
     );
     assert.equal(statusRes.ok, true);
     assert.equal(statusRes.daemon.running, true);
-    assert.equal(statusRes.watermark, 79.5);
+    assert.equal(statusRes.watermark, 58.5);
     assert.equal(statusRes.hysteresisBand, 'COMPACT_DUE');
     assert.equal(statusRes.pinnedFactsCount, 1);
     assert.equal(statusRes.modulesLoaded.telemetry, true);
