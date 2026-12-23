@@ -138,7 +138,7 @@ function renderStatus(data) {
   $('bandBadge').textContent = d.band || 'NORMAL';
   const fill = $('gaugeFill');
   fill.style.width = pct + '%';
-  fill.style.background = pct >= (p.hardGuardPct || 60) ? 'var(--danger)' : pct >= (p.compactDuePct || 40) ? 'var(--warn)' : 'var(--ok)';
+  fill.style.background = pct >= (p.hardGuardPct || 55) ? 'var(--danger)' : pct >= (p.compactDuePct || 35) ? 'var(--warn)' : 'var(--ok)';
   $('waterText').textContent = pct.toFixed(1) + '% (' + (t.promptTokens || 0) + ' / ' + (t.maxContextTokens || 0) + ')';
   $('compressText').textContent = '可压缩比: ' + (t.compressibleRatio === null || t.compressibleRatio === undefined ? '--' : (t.compressibleRatio * 100).toFixed(1) + '%');
   $('sourceText').textContent = (t.source || '--') + ' | cp:' + (t.checkpointCount ?? 0);
@@ -158,9 +158,9 @@ function renderStatus(data) {
     $('pArchive').checked = Boolean(p.archiveOnHandoff);
     $('pMode').value = p.mode || 'auto';
     $('pRatio').value = p.minCompressibleRatio ?? 0.35;
-    $('pPrepare').value = p.preparePct ?? 32;
-    $('pCompact').value = p.compactDuePct ?? 40;
-    $('pHard').value = p.hardGuardPct ?? 60;
+    $('pPrepare').value = p.preparePct ?? 28;
+    $('pCompact').value = p.compactDuePct ?? 35;
+    $('pHard').value = p.hardGuardPct ?? 55;
     $('pCooldownMin').value = Math.round((p.cooldownMs ?? 300000) / 60000);
   }
 

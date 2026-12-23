@@ -82,9 +82,9 @@ function finalizePreInvocation(input, deps, telemetry) {
   // 3. HARD_GUARD transition check
   if (telemetry && Number.isFinite(Number(telemetry.usedPct))) {
     const usedPct = Number(telemetry.usedPct);
-    const hardGuardPct = Number(policy.hardGuardPct) || 60;
-    const preparePct = Number(policy.preparePct) || 32;
-    const compactDuePct = Number(policy.compactDuePct) || 40;
+    const hardGuardPct = Number(policy.hardGuardPct) || 55;
+    const preparePct = Number(policy.preparePct) || 28;
+    const compactDuePct = Number(policy.compactDuePct) || 35;
 
     if (usedPct >= hardGuardPct) {
       if (!state.hardGuardNotified) {
