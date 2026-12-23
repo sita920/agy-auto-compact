@@ -1340,12 +1340,12 @@ test('14. compressibleRatio uses current context (not 1M window) so 200k/1M trig
   }
 });
 
-test('15. Tier 1B CDP uses trusted Input.insertText/dispatchKeyEvent and never hijacks wrong foreground tab', async () => {
+test('15. Tier 1B CDP uses trusted Input.insertText/dispatchKeyEvent and background iframe without hijacking foreground tab', async () => {
   const tmp = makeTempWorkspace('agy-cdp-bg-');
   try {
     const lockPath = join(tmp, 'cdp.lock');
 
-    // 1) Background conversation not open in any Electron tab -> target_conversation_not_open (never hijack another tab)
+    // 1) No localhost Antigravity host page at all -> target_conversation_not_open (never hijack unrelated data:/external page)
     const noMatchRes = await executeTier1bCdp({
       conversationId: 'bg-conv-id-1111',
       devToolsPort: 49999,
@@ -1356,8 +1356,8 @@ test('15. Tier 1B CDP uses trusted Input.insertText/dispatchKeyEvent and never h
         json: async () => [
           {
             type: 'page',
-            title: 'Other Foreground Chat - Antigravity',
-            url: 'http://127.0.0.1:54753/c/other-fg-conv-9999',
+            title: 'Blank Splash',
+            url: 'data:text/html,<html></html>',
             webSocketDebuggerUrl: 'ws://127.0.0.1:49999/devtools/page/1',
           },
         ],

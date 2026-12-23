@@ -413,6 +413,114 @@ async function dispatchCdpEnter(session) {
   });
 }
 
+function buildBackgroundIframeCompactScript(conversationId) {
+  const safePath = `/c/${encodeURIComponent(conversationId)}`;
+  return `(async () => {
+    const prevActive = document.activeElement;
+    const existing = document.getElementById('__agy_auto_compact_bg_frame__');
+    if (existing) {
+      try { existing.remove(); } catch {}
+    }
+    const frame = document.createElement('iframe');
+    frame.id = '__agy_auto_compact_bg_frame__';
+    frame.src = ${JSON.stringify(safePath)};
+    frame.setAttribute('aria-hidden', 'true');
+    frame.style.cssText = 'position:fixed;left:-10000px;top:-10000px;width:960px;height:640px;opacity:0;pointer-events:none;border:0;';
+    document.body.appendChild(frame);
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    try {
+      const selectors = [
+        '[data-testid="agent-input-box"] [data-lexical-editor="true"]',
+        '[contenteditable="true"]',
+        'textarea'
+      ];
+      let ed = null;
+      let doc = null;
+      const mountDeadline = Date.now() + 8000;
+      while (Date.now() < mountDeadline) {
+        try {
+          doc = frame.contentDocument;
+          if (doc) {
+            for (const sel of selectors) {
+              const cand = doc.querySelector(sel);
+              if (cand) { ed = cand; break; }
+            }
+            if (ed) break;
+          }
+        } catch {}
+        await sleep(200);
+      }
+      if (!ed || !doc) {
+        return { ok: false, reason: 'bg_iframe_mount_timeout' };
+      }
+
+      const currentText = ('value' in ed && typeof ed.value === 'string')
+        ? ed.value
+        : (ed.innerText || ed.textContent || '');
+      if (currentText.trim().length > 0) {
+        return { ok: false, reason: 'composer_not_empty' };
+      }
+
+      ed.focus();
+      if ('value' in ed && typeof ed.value === 'string') {
+        const proto = frame.contentWindow?.HTMLTextAreaElement?.prototype || HTMLTextAreaElement.prototype;
+        const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+        if (setter) setter.call(ed, '/compact');
+        else ed.value = '/compact';
+        ed.dispatchEvent(new Event('input', { bubbles: true }));
+      } else {
+        doc.execCommand('insertText', false, '/compact');
+      }
+
+      let typeaheadClicked = false;
+      const taDeadline = Date.now() + 800;
+      while (Date.now() < taDeadline) {
+        const items = Array.from(doc.querySelectorAll('[id^="typeahead-item-"], [role="option"]'));
+        const match = items.find((item) => (item.innerText || item.textContent || '').toLowerCase().includes('compact'));
+        if (match) {
+          match.click();
+          typeaheadClicked = true;
+          await sleep(200);
+          break;
+        }
+        await sleep(100);
+      }
+
+      let sendClicked = false;
+      const btnSelectors = [
+        '[data-testid="input-send-button"]',
+        'button[aria-label*="Send" i]',
+        'button[type="submit"]'
+      ];
+      const sendDeadline = Date.now() + 600;
+      while (Date.now() < sendDeadline) {
+        for (const sel of btnSelectors) {
+          const btn = doc.querySelector(sel);
+          if (btn && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true') {
+            btn.click();
+            sendClicked = true;
+            break;
+          }
+        }
+        if (sendClicked) break;
+        await sleep(100);
+      }
+
+      if (!sendClicked) {
+        const EvCtor = frame.contentWindow?.KeyboardEvent || KeyboardEvent;
+        ed.dispatchEvent(new EvCtor('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+        ed.dispatchEvent(new EvCtor('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+      }
+
+      await sleep(800);
+      return { ok: true, method: 'bg_iframe', typeaheadClicked, sendClicked };
+    } finally {
+      try { frame.remove(); } catch {}
+      try { if (prevActive && typeof prevActive.focus === 'function') prevActive.focus(); } catch {}
+    }
+  })()`;
+}
+
 function buildSubmitCompactScript(selector) {
   return `(() => {
     const el = document.querySelector(${JSON.stringify(selector)});
@@ -503,6 +611,7 @@ export async function executeTier1bCdp({
     }
 
     // Guard 2: Connect CDP or injected cdpImpl
+    let useBackgroundIframe = false;
     if (cdpImpl) {
       session = typeof cdpImpl === 'function'
         ? await cdpImpl({ conversationId, devToolsPort })
@@ -527,7 +636,14 @@ export async function executeTier1bCdp({
           (t) => String(t.url || '').includes(conversationId) || String(t.title || '').includes(conversationId)
         );
         if (!target?.webSocketDebuggerUrl) {
-          return { ok: false, tier: 'tier1b', skippedReason: 'target_conversation_not_open' };
+          // Conversation is in the background (not the active SPA route).
+          // Attach to the same-origin Antigravity host page and submit /compact via an invisible offscreen iframe.
+          const hostPage = pages.find((t) => /^https?:\/\/(127\.0\.0\.1|localhost):\d+\//i.test(String(t.url || '')));
+          if (!hostPage?.webSocketDebuggerUrl) {
+            return { ok: false, tier: 'tier1b', skippedReason: 'target_conversation_not_open' };
+          }
+          target = hostPage;
+          useBackgroundIframe = true;
         }
       } else {
         target =
@@ -538,6 +654,29 @@ export async function executeTier1bCdp({
         }
       }
       session = await createWebSocketCdpSession(target.webSocketDebuggerUrl, Math.min(timeoutMs, 8000));
+    }
+
+    if (useBackgroundIframe) {
+      if (typeof session?.evaluate !== 'function') {
+        return { ok: false, tier: 'tier1b', skippedReason: 'cdp_session_invalid' };
+      }
+      const bgRes = await session.evaluate(buildBackgroundIframeCompactScript(conversationId));
+      if (!bgRes || bgRes.ok === false) {
+        return { ok: false, tier: 'tier1b', skippedReason: bgRes?.reason || 'bg_iframe_failed' };
+      }
+      let checkpointAdvanced = false;
+      if (typeof pollCheckpoint === 'function') {
+        const deadline = Date.now() + timeoutMs;
+        const cpStepMs = Math.max(50, Number(checkpointPollIntervalMs) || 500);
+        while (Date.now() <= deadline) {
+          if (await pollCheckpoint()) {
+            checkpointAdvanced = true;
+            break;
+          }
+          await new Promise((r) => setTimeout(r, cpStepMs));
+        }
+      }
+      return { ok: true, tier: 'tier1b', mode: 'background_iframe', command: '/compact', checkpointAdvanced };
     }
 
     // Guard 3: Inspect composer; abort immediately if user has any draft text
@@ -1005,6 +1144,9 @@ export async function executeCompaction({
     'composer_not_found',
     'composer_missing',
     'submit_failed',
+    'target_conversation_not_open',
+    'bg_iframe_mount_timeout',
+    'bg_iframe_failed',
   ]);
   if (probe.tier1bAvailable || cdpImpl) {
     const t1b = await executeTier1bCdp({
