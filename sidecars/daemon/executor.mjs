@@ -357,21 +357,75 @@ function buildFocusAndVerifyEmptyScript(selector) {
   return `(() => {
     const el = document.querySelector(${JSON.stringify(selector)});
     if (!el) return { ok: false, reason: 'composer_missing' };
-    el.focus();
     const current = ('value' in el && typeof el.value === 'string') ? el.value : (el.innerText || el.textContent || '');
-    if (current.trim().length > 0) return { ok: false, reason: 'composer_not_empty' };
-    return { ok: true };
+    if (current.replace(/\\u200B/g, '').trim().length > 0) return { ok: false, reason: 'composer_not_empty' };
+    try { window.__agPrismStrictInputFocus?.allowReturnFocus?.(document, el, 800); } catch {}
+    el.focus();
+    try {
+      if (!('value' in el && typeof el.value === 'string')) {
+        const sel = window.getSelection?.();
+        const range = sel && document.createRange?.();
+        if (range) {
+          range.selectNodeContents(el);
+          range.collapse(false);
+          sel.removeAllRanges();
+          sel.addRange(range);
+        }
+      }
+    } catch {}
+    const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : { left: 0, top: 0, width: 0, height: 0 };
+    return {
+      ok: true,
+      cx: Math.round(rect.left + Math.max(4, rect.width / 2)),
+      cy: Math.round(rect.top + Math.max(4, rect.height / 2)),
+      hasRect: rect.width > 0 && rect.height > 0,
+    };
+  })()`;
+}
+
+function buildVerifyOrFallbackInsertScript(selector) {
+  return `(() => {
+    const el = document.querySelector(${JSON.stringify(selector)});
+    if (!el) return { ok: false, reason: 'composer_missing' };
+    const readTxt = () => (('value' in el && typeof el.value === 'string') ? el.value : (el.innerText || el.textContent || '')).replace(/\\u200B/g, '').trim();
+    if (readTxt().toLowerCase().includes('compact')) return { ok: true, inserted: true, via: 'cdp' };
+    try { window.__agPrismStrictInputFocus?.allowReturnFocus?.(document, el, 800); } catch {}
+    el.focus();
+    if ('value' in el && typeof el.value === 'string') {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+      if (setter) setter.call(el, '/compact');
+      else el.value = '/compact';
+      el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: '/compact' }));
+    } else {
+      try {
+        const sel = window.getSelection?.();
+        const range = sel && document.createRange?.();
+        if (range) {
+          range.selectNodeContents(el);
+          range.collapse(false);
+          sel.removeAllRanges();
+          sel.addRange(range);
+        }
+      } catch {}
+      document.execCommand('insertText', false, '/compact');
+    }
+    const after = readTxt().toLowerCase();
+    return after.includes('compact')
+      ? { ok: true, inserted: true, via: 'execCommand' }
+      : { ok: false, reason: 'insert_failed', text: after };
   })()`;
 }
 
 const CLICK_TYPEAHEAD_COMPACT_SCRIPT = `(() => {
-  const items = Array.from(document.querySelectorAll('[id^="typeahead-item-"], [role="option"]'));
+  const items = Array.from(document.querySelectorAll('[id^="typeahead-item-"][role="option"], [role="listbox"] [role="option"], [data-testid="slash-command-menu"] [role="option"], [id^="typeahead-item-"]'));
   for (const item of items) {
-    const rect = item.getBoundingClientRect ? item.getBoundingClientRect() : { width: 0, height: 0 };
+    if (item.getAttribute('aria-disabled') === 'true') continue;
+    const rect = item.getBoundingClientRect ? item.getBoundingClientRect() : { width: 1, height: 1 };
     if (rect.width === 0 && rect.height === 0) continue;
-    const text = (item.innerText || item.textContent || '').toLowerCase();
-    if (text.includes('compact')) {
-      item.click();
+    const labelEl = item.querySelector('[data-testid="menu-option-label"]');
+    const labelTxt = (labelEl ? labelEl.textContent : (item.innerText || item.textContent || '')).trim().toLowerCase();
+    if (labelTxt === 'compact' || labelTxt === '/compact' || labelTxt.includes('/compact') || labelTxt.includes('compact')) {
+      (labelEl || item).click();
       return { clicked: true, matched: 'compact' };
     }
   }
@@ -381,6 +435,8 @@ const CLICK_TYPEAHEAD_COMPACT_SCRIPT = `(() => {
 const CLICK_SEND_BUTTON_SCRIPT = `(() => {
   const selectors = [
     '[data-testid="input-send-button"]',
+    '[data-testid="send-button"]',
+    '[data-testid="agent-input-box"] button[type="submit"]',
     'button[aria-label*="Send" i]',
     'button[type="submit"]'
   ];
@@ -389,7 +445,7 @@ const CLICK_SEND_BUTTON_SCRIPT = `(() => {
     if (!btn) continue;
     const rect = btn.getBoundingClientRect ? btn.getBoundingClientRect() : { width: 0, height: 0 };
     if (rect.width === 0 && rect.height === 0) continue;
-    if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') continue;
+    if (btn.disabled || btn.getAttribute('aria-disabled') === 'true' || btn.hasAttribute('disabled')) continue;
     btn.click();
     return { clicked: true, selector: sel };
   }
@@ -461,34 +517,57 @@ function buildBackgroundIframeCompactScript(conversationId) {
         return { ok: false, reason: 'composer_not_empty' };
       }
 
+      try { frame.contentWindow?.__agPrismStrictInputFocus?.allowReturnFocus?.(doc, ed, 800); } catch {}
       ed.focus();
       if ('value' in ed && typeof ed.value === 'string') {
         const proto = frame.contentWindow?.HTMLTextAreaElement?.prototype || HTMLTextAreaElement.prototype;
         const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
         if (setter) setter.call(ed, '/compact');
         else ed.value = '/compact';
-        ed.dispatchEvent(new Event('input', { bubbles: true }));
+        ed.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: '/compact' }));
       } else {
+        try {
+          const sel = frame.contentWindow?.getSelection?.() || doc.getSelection?.();
+          const range = sel && doc.createRange?.();
+          if (range) {
+            range.selectNodeContents(ed);
+            range.collapse(false);
+            sel.removeAllRanges();
+            sel.addRange(range);
+          }
+        } catch {}
         doc.execCommand('insertText', false, '/compact');
       }
 
+      const afterInsert = (('value' in ed && typeof ed.value === 'string') ? ed.value : (ed.innerText || ed.textContent || '')).replace(/\u200B/g, '').trim().toLowerCase();
+      if (!afterInsert.includes('compact')) {
+        return { ok: false, reason: 'insert_failed' };
+      }
+
       let typeaheadClicked = false;
-      const taDeadline = Date.now() + 800;
+      const taDeadline = Date.now() + 1000;
       while (Date.now() < taDeadline) {
-        const items = Array.from(doc.querySelectorAll('[id^="typeahead-item-"], [role="option"]'));
-        const match = items.find((item) => (item.innerText || item.textContent || '').toLowerCase().includes('compact'));
-        if (match) {
-          match.click();
-          typeaheadClicked = true;
-          await sleep(200);
-          break;
+        const items = Array.from(doc.querySelectorAll('[id^="typeahead-item-"][role="option"], [role="listbox"] [role="option"], [data-testid="slash-command-menu"] [role="option"], [id^="typeahead-item-"]'));
+        for (const item of items) {
+          if (item.getAttribute('aria-disabled') === 'true') continue;
+          const labelEl = item.querySelector('[data-testid="menu-option-label"]');
+          const lbl = (labelEl ? labelEl.textContent : (item.innerText || item.textContent || '')).trim().toLowerCase();
+          if (lbl === 'compact' || lbl === '/compact' || lbl.includes('compact')) {
+            (labelEl || item).click();
+            typeaheadClicked = true;
+            await sleep(200);
+            break;
+          }
         }
+        if (typeaheadClicked) break;
         await sleep(100);
       }
 
       let sendClicked = false;
       const btnSelectors = [
         '[data-testid="input-send-button"]',
+        '[data-testid="send-button"]',
+        '[data-testid="agent-input-box"] button[type="submit"]',
         'button[aria-label*="Send" i]',
         'button[type="submit"]'
       ];
@@ -696,7 +775,7 @@ export async function executeTier1bCdp({
       return { ok: false, tier: 'tier1b', skippedReason: 'composer_not_found' };
     }
 
-    // Step 4: Submit /compact (prefer trusted CDP Input.* so background/unfocused Electron windows work reliably)
+    // Step 4: Submit /compact (prefer trusted CDP Input.* + mouse focus + strictInputFocus bypass)
     let submitRes;
     if (typeof session?.submitCompact === 'function') {
       submitRes = await session.submitCompact('/compact');
@@ -706,13 +785,35 @@ export async function executeTier1bCdp({
       if (prep && prep.ok === false) {
         return { ok: false, tier: 'tier1b', skippedReason: prep.reason || 'submit_failed' };
       }
-      await session.send('Input.insertText', { text: '/compact' });
-      await new Promise((r) => setTimeout(r, 250));
-      const ta = await session.evaluate(CLICK_TYPEAHEAD_COMPACT_SCRIPT);
-      if (ta?.clicked) {
-        await new Promise((r) => setTimeout(r, 150));
+      if (prep?.hasRect) {
+        try {
+          await session.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: prep.cx, y: prep.cy, button: 'left', clickCount: 1 });
+          await session.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: prep.cx, y: prep.cy, button: 'left', clickCount: 1 });
+        } catch {
+          // ignore mouse focus error
+        }
       }
-      const btn = await session.evaluate(CLICK_SEND_BUTTON_SCRIPT);
+      await session.send('Input.insertText', { text: '/compact' });
+      await new Promise((r) => setTimeout(r, 150));
+      const verified = await session.evaluate(buildVerifyOrFallbackInsertScript(sel));
+      if (verified && verified.ok === false) {
+        return { ok: false, tier: 'tier1b', skippedReason: verified.reason || 'insert_failed' };
+      }
+      let ta = { clicked: false };
+      for (let i = 0; i < 8; i++) {
+        ta = await session.evaluate(CLICK_TYPEAHEAD_COMPACT_SCRIPT);
+        if (ta?.clicked) {
+          await new Promise((r) => setTimeout(r, 200));
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      let btn = { clicked: false };
+      for (let i = 0; i < 6; i++) {
+        btn = await session.evaluate(CLICK_SEND_BUTTON_SCRIPT);
+        if (btn?.clicked) break;
+        await new Promise((r) => setTimeout(r, 100));
+      }
       if (!btn?.clicked) {
         await dispatchCdpEnter(session);
       }
@@ -1144,6 +1245,7 @@ export async function executeCompaction({
     'composer_not_found',
     'composer_missing',
     'submit_failed',
+    'insert_failed',
     'target_conversation_not_open',
     'bg_iframe_mount_timeout',
     'bg_iframe_failed',
