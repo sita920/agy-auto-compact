@@ -5,7 +5,7 @@ export const DEFAULT_POLICY = Object.freeze({
   compactDuePct: 30,
   hardGuardPct: 50,
   maxAbsolutePromptTokens: 155000,
-  minCompressibleRatio: 0.35,
+  minCompressibleRatio: 0.2,
   cooldownMs: 300000,
   cooldownDeltaPct: 16,
   minDropPct: 15,
@@ -207,7 +207,10 @@ export function recordCompactionOutcome(
   // avoid falsely tripping low_drop_loop_guard and estimate the post-compaction floor instead.
   const pendingMeter = Boolean(checkpointAdvanced) && rawDropPct < p.minDropPct;
   const effectiveAfter = pendingMeter
-    ? (Number.isFinite(Number(estimatedAfterPct)) ? Number(estimatedAfterPct) : Math.min(rawAfter, 10))
+    ? Math.min(
+        before,
+        Number.isFinite(Number(estimatedAfterPct)) ? Number(estimatedAfterPct) : Math.min(rawAfter, 10)
+      )
     : rawAfter;
   const dropPct = Number((before - effectiveAfter).toFixed(2));
   const lowDrop = !pendingMeter && dropPct < p.minDropPct;

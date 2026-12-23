@@ -25,7 +25,7 @@ export const DEFAULT_POLICY = Object.freeze({
   compactDuePct: 30,
   hardGuardPct: 50,
   maxAbsolutePromptTokens: 155000,
-  minCompressibleRatio: 0.35,
+  minCompressibleRatio: 0.2,
   cooldownMs: 300000,
   cooldownDeltaPct: 16,
   minDropPct: 15,

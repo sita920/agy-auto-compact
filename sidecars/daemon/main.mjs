@@ -157,7 +157,7 @@ function renderStatus(data) {
     $('pEnabled').checked = Boolean(p.enabled);
     $('pArchive').checked = Boolean(p.archiveOnHandoff);
     $('pMode').value = p.mode || 'auto';
-    $('pRatio').value = p.minCompressibleRatio ?? 0.35;
+    $('pRatio').value = p.minCompressibleRatio ?? 0.2;
     $('pPrepare').value = p.preparePct ?? 25;
     $('pCompact').value = p.compactDuePct ?? 30;
     $('pHard').value = p.hardGuardPct ?? 50;

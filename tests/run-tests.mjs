@@ -475,11 +475,11 @@ test('5. Stop hook idle boundary guard & prepare/compact daemon notifications', 
   }
 });
 
-// 6. compressibleRatio < 0.35 suppresses in-place compaction + cooldown anti-loop + calibrated defaults
-test('6. compressibleRatio < 0.35 suppression, cooldown anti-loop & calibrated defaults', async () => {
-  // Low compressibleRatio suppresses in-place compaction at COMPACT_DUE & HARD_GUARD
+// 6. compressibleRatio < 0.20 suppresses in-place compaction + cooldown anti-loop + calibrated defaults
+test('6. compressibleRatio < 0.20 suppression, cooldown anti-loop & calibrated defaults', async () => {
+  // Low compressibleRatio (< 0.20) suppresses in-place compaction at COMPACT_DUE & HARD_GUARD
   const lowCompCompact = evaluatePolicy({
-    telemetry: { usedPct: 44, promptTokens: 160000, compressibleRatio: 0.28 },
+    telemetry: { usedPct: 44, promptTokens: 160000, compressibleRatio: 0.15 },
     state: {},
   });
   assert.equal(lowCompCompact.band, 'COMPACT_DUE');
@@ -488,12 +488,22 @@ test('6. compressibleRatio < 0.35 suppression, cooldown anti-loop & calibrated d
   assert.equal(lowCompCompact.reason, 'low_compressible_ratio');
 
   const lowCompHard = evaluatePolicy({
-    telemetry: { usedPct: 62, promptTokens: 182000, compressibleRatio: 0.25 },
+    telemetry: { usedPct: 62, promptTokens: 182000, compressibleRatio: 0.12 },
     state: {},
   });
   assert.equal(lowCompHard.band, 'HARD_GUARD');
   assert.equal(lowCompHard.allowInPlaceCompact, false);
   assert.equal(lowCompHard.preferHandoff, true);
+
+  // Moderate compressibleRatio (e.g. 0.25 at 33% usedPct) allows in-place compaction instead of forcing Tier 2
+  const okCompCompact = evaluatePolicy({
+    telemetry: { usedPct: 33, promptTokens: 140000, compressibleRatio: 0.25 },
+    state: {},
+  });
+  assert.equal(okCompCompact.band, 'COMPACT_DUE');
+  assert.equal(okCompCompact.allowInPlaceCompact, true);
+  assert.equal(okCompCompact.preferHandoff, false);
+  assert.equal(okCompCompact.reason, 'compact_due_pct');
 
   // Absolute token trigger at 155k even when percentage is below 30% (e.g., 840k context window)
   const absTokTrigger = evaluatePolicy({
@@ -534,6 +544,15 @@ test('6. compressibleRatio < 0.35 suppression, cooldown anti-loop & calibrated d
   assert.equal(statePendingMeter.consecutiveCompactions, 2);
   assert.equal(statePendingMeter.lastCompactionUsedPct, 7.7);
   assert.ok(statePendingMeter.lastDropPct > 30);
+
+  // Forced compaction when already below estimated floor must not record negative lastDropPct
+  const statePendingLowFloor = recordCompactionOutcome(
+    { consecutiveCompactions: 1 },
+    { beforePct: 6.5, afterPct: 6.6, checkpointAdvanced: true, estimatedAfterPct: 7.68, nowMs: t0 }
+  );
+  assert.equal(statePendingLowFloor.cooldownReason, 'post_compaction_pending_meter');
+  assert.equal(statePendingLowFloor.lastCompactionUsedPct, 6.5);
+  assert.equal(statePendingLowFloor.lastDropPct, 0);
 
   // Inside 5-min cooldown AND delta < 16% (30 -> 44) -> COOLDOWN
   const duringCooldown = evaluatePolicy({
