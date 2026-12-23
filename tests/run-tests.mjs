@@ -463,6 +463,7 @@ test('5. Stop hook idle boundary guard & prepare/compact daemon notifications', 
     assert.equal(calls.length, 2);
     assert.equal(calls[1].endpoint, '/api/notify/compact');
     assert.equal(calls[1].payload.band, 'COMPACT_DUE');
+    assert.equal(calls[1].payload.async, true);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
@@ -780,6 +781,59 @@ test('9. Tier 1B CDP guards (not_idle & non-empty composer -> Tier 3 fallback)',
     assert.ok(compRes.inlineMarkdown.includes('82.0%'));
     assert.equal(lsCalled, false);
     assert.equal(submitCalled, false);
+
+    // Through executeCompaction: not_idle degrades to Tier 3 notice, NOT Tier 2 handoff
+    let notIdleLsCalled = false;
+    const notIdleCompRes = await executeCompaction({
+      conversationId: 'conv-cdp',
+      telemetry: { usedPct: 48, compressibleRatio: 0.5 },
+      capsule: { estimatedTokens: 320 },
+      env: { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:9', ANTIGRAVITY_CSRF_TOKEN: 'tok' },
+      homeDir: tmp,
+      appDataDir: tmp,
+      lockPath,
+      getRunState: async () => 'RUN_STATE_RUNNING',
+      idleWaitMs: 0,
+      fetchImpl: async () => {
+        notIdleLsCalled = true;
+        throw new Error('LS should not be called when not_idle');
+      },
+      cdpImpl: {
+        inspectComposer: async () => ({ found: true, nonEmpty: false, textLength: 0 }),
+        submitCompact: async () => ({ ok: true }),
+        close: async () => {},
+      },
+    });
+    assert.equal(notIdleCompRes.ok, true);
+    assert.equal(notIdleCompRes.tier, 'tier3');
+    assert.equal(notIdleCompRes.reason, 'not_idle');
+    assert.equal(notIdleLsCalled, false);
+
+    // Short-poll idle wait: transitions from RUN_STATE_RUNNING -> RUN_STATE_IDLE and submits /compact
+    let pollCalls = 0;
+    let polledSubmit = false;
+    const polledRes = await executeTier1bCdp({
+      conversationId: 'conv-cdp',
+      lockPath,
+      idleWaitMs: 600,
+      idlePollIntervalMs: 15,
+      getRunState: async () => {
+        pollCalls += 1;
+        return pollCalls >= 3 ? 'RUN_STATE_IDLE' : 'RUN_STATE_RUNNING';
+      },
+      cdpImpl: {
+        inspectComposer: async () => ({ found: true, nonEmpty: false, textLength: 0 }),
+        submitCompact: async (cmd) => {
+          polledSubmit = cmd === '/compact';
+          return { ok: true };
+        },
+        close: async () => {},
+      },
+    });
+    assert.equal(polledRes.ok, true);
+    assert.equal(polledRes.tier, 'tier1b');
+    assert.equal(polledSubmit, true);
+    assert.ok(pollCalls >= 3);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
@@ -924,6 +978,17 @@ test('10. MCP server.mjs integration with real sibling modules & daemon', async 
       body: JSON.stringify({ conversationId: cid, artifactDir: artDir, cwd: tmp, force: true }),
     });
     assert.equal(daemonCompactHttp.ok, true);
+
+    // Async Stop-hook notification returns 202 immediately without blocking Stop unwind
+    const asyncCompactHttp = await fetch(`${daemonHandle.runtime.baseUrl}/api/notify/compact`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ conversationId: cid, artifactDir: artDir, cwd: tmp, force: true, async: true }),
+    });
+    assert.equal(asyncCompactHttp.status, 202);
+    const asyncCompactJson = await asyncCompactHttp.json();
+    assert.equal(asyncCompactJson.ok, true);
+    assert.equal(asyncCompactJson.accepted, true);
     const queuedPre = await evaluatePreInvocation(
       { conversationId: cid, artifactDirectoryPath: artDir },
       { pluginDataDir: dataDir, agyDir: join(tmp, '.gemini', 'antigravity'), getTelemetry: () => ({ usedPct: 79.5 }) }

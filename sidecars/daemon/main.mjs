@@ -446,7 +446,7 @@ export function createDaemonServer({
       if (req.method === 'POST' && pathname === '/api/notify/compact') {
         const body = await readJsonBody(req);
         const cid = String(body.conversationId || '').trim() || resolveActiveSnapshotConversationId(defaultSnapshotPath);
-        const result = await enqueueJob(cid, async () => {
+        const runCompactJob = async () => {
           const state = getConvState(cid);
           const artifactDir = String(body.artifactDir || state.artifactDir || '').trim();
           const cwd = String(body.cwd || state.cwd || '').trim();
@@ -468,6 +468,10 @@ export function createDaemonServer({
           });
           capsules.set(cid || '_default', capsule);
 
+          const beforeCpSig = telemetry.checkpointSig;
+          const beforePct = Number(telemetry.usedPct) || 0;
+          let polledAfterTelemetry = null;
+
           const execRes = await executeCompaction({
             conversationId: cid,
             artifactDir,
@@ -483,6 +487,17 @@ export function createDaemonServer({
             homeDir,
             pluginDataDir: dataDir,
             env,
+            timeoutMs: 30000,
+            pollCheckpoint: () => {
+              const nextT = collectTelemetry({ conversationId: cid, artifactDir, snapshotPath: defaultSnapshotPath });
+              polledAfterTelemetry = nextT;
+              const cpAdvanced = Boolean(nextT.checkpointSig && nextT.checkpointSig !== beforeCpSig);
+              const pctDropped =
+                beforePct > 0 &&
+                Number.isFinite(Number(nextT.usedPct)) &&
+                beforePct - Number(nextT.usedPct) >= 5;
+              return cpAdvanced || pctDropped;
+            },
           });
 
           if (execRes.ok && execRes.tier === 'tier3' && execRes.inlineMarkdown) {
@@ -490,7 +505,9 @@ export function createDaemonServer({
           }
 
           if (execRes.ok && (execRes.tier === 'tier1b' || execRes.tier === 'tier1a')) {
-            const afterTelemetry = collectTelemetry({ conversationId: cid, artifactDir, snapshotPath: defaultSnapshotPath });
+            const afterTelemetry =
+              polledAfterTelemetry ||
+              collectTelemetry({ conversationId: cid, artifactDir, snapshotPath: defaultSnapshotPath });
             convStates[cid || '_default'] = recordCompactionOutcome(state, {
               beforePct: telemetry.usedPct,
               afterPct: afterTelemetry.usedPct,
@@ -502,7 +519,16 @@ export function createDaemonServer({
           }
 
           return { ok: true, result: execRes, capsule, decision, telemetry };
-        });
+        };
+
+        if (body.async === true) {
+          // Respond 202 immediately so Stop hook exits and LS transitions to RUN_STATE_IDLE
+          sendJson(res, 202, { ok: true, accepted: true, conversationId: cid });
+          enqueueJob(cid, runCompactJob).catch(() => {});
+          return;
+        }
+
+        const result = await enqueueJob(cid, runCompactJob);
         sendJson(res, 200, result);
         return;
       }

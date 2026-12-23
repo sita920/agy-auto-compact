@@ -388,6 +388,9 @@ export async function executeTier1bCdp({
   homeDir = homedir(),
   fetchImpl = globalThis.fetch,
   timeoutMs = 15000,
+  idleWaitMs,
+  idlePollIntervalMs = 400,
+  checkpointPollIntervalMs = 500,
 } = {}) {
   const resolvedLockPath = lockPath || join(resolvePluginDataDir({ homeDir, env }), 'cdp.lock');
   if (!acquireCdpLock(resolvedLockPath)) {
@@ -396,22 +399,43 @@ export async function executeTier1bCdp({
 
   let session = null;
   try {
-    // Guard 1: Conversation must be RUN_STATE_IDLE
-    let runState = '';
-    if (typeof getRunState === 'function') {
-      runState = String((await getRunState(conversationId)) || '');
-    } else {
+    // Guard 1: Conversation must be RUN_STATE_IDLE (short-poll when waiting for Stop hook to unwind)
+    const effectiveIdleWaitMs =
+      idleWaitMs !== undefined
+        ? Math.max(0, Number(idleWaitMs) || 0)
+        : typeof getRunState === 'function'
+          ? 0
+          : 8000;
+    const pollStepMs = Math.max(10, Number(idlePollIntervalMs) || 400);
+
+    let lsAddr = '';
+    let csrf = '';
+    if (typeof getRunState !== 'function') {
       const probed = await probeChannels({ homeDir, env, fetchImpl });
-      const lsAddr = probed.lsAddress;
-      const csrf = String(env?.ANTIGRAVITY_CSRF_TOKEN || '').trim() || readLiveHubDaemons(homeDir)[0]?.csrfToken || '';
+      lsAddr = probed.lsAddress || '';
+      csrf = String(env?.ANTIGRAVITY_CSRF_TOKEN || '').trim() || readLiveHubDaemons(homeDir)[0]?.csrfToken || '';
+    }
+
+    const readRunStateOnce = async () => {
+      if (typeof getRunState === 'function') {
+        return String((await getRunState(conversationId)) || '');
+      }
       if (lsAddr && csrf && conversationId) {
         try {
           const resp = await callLsJson(lsAddr, csrf, 'GetConversation', { conversationId }, fetchImpl);
-          runState = String(resp?.data?.state?.runState || '');
+          return String(resp?.data?.state?.runState || '');
         } catch {
-          runState = '';
+          return '';
         }
       }
+      return '';
+    };
+
+    const idleDeadline = Date.now() + effectiveIdleWaitMs;
+    let runState = await readRunStateOnce();
+    while (runState !== 'RUN_STATE_IDLE' && Date.now() < idleDeadline) {
+      await new Promise((r) => setTimeout(r, Math.min(pollStepMs, Math.max(10, idleDeadline - Date.now()))));
+      runState = await readRunStateOnce();
     }
 
     if (runState !== 'RUN_STATE_IDLE') {
@@ -482,12 +506,13 @@ export async function executeTier1bCdp({
     let checkpointAdvanced = false;
     if (typeof pollCheckpoint === 'function') {
       const deadline = Date.now() + timeoutMs;
+      const cpStepMs = Math.max(50, Number(checkpointPollIntervalMs) || 500);
       while (Date.now() <= deadline) {
         if (await pollCheckpoint()) {
           checkpointAdvanced = true;
           break;
         }
-        await new Promise((r) => setTimeout(r, 250));
+        await new Promise((r) => setTimeout(r, cpStepMs));
       }
     }
 
@@ -833,6 +858,9 @@ export async function executeCompaction({
   getRunState,
   pollCheckpoint,
   lockPath,
+  timeoutMs = 15000,
+  idleWaitMs,
+  idlePollIntervalMs,
 } = {}) {
   const p = { ...DEFAULT_POLICY, ...(policy || {}) };
   const consecutiveCount = (Number(state?.consecutiveCompactions) || 0) + 1;
@@ -883,6 +911,12 @@ export async function executeCompaction({
   }
 
   // Tier 1B CDP
+  const NO_HANDOFF_SKIP_REASONS = new Set([
+    'composer_not_empty',
+    'not_idle',
+    'run_state_unknown',
+    'cdp_lock_busy',
+  ]);
   if (probe.tier1bAvailable || cdpImpl) {
     const t1b = await executeTier1bCdp({
       conversationId,
@@ -894,10 +928,13 @@ export async function executeCompaction({
       env,
       homeDir,
       fetchImpl,
+      timeoutMs,
+      idleWaitMs,
+      idlePollIntervalMs,
     });
-    if (t1b.skippedReason === 'composer_not_empty') {
-      // Never overwrite or bypass a user's active draft with Tier 2 handoff
-      return buildTier3Notice({ telemetry, capsule, reason: 'composer_not_empty' });
+    if (NO_HANDOFF_SKIP_REASONS.has(t1b.skippedReason)) {
+      // Never silently spawn a Tier 2 handoff conversation when user is typing or session is still busy
+      return buildTier3Notice({ telemetry, capsule, reason: t1b.skippedReason });
     }
     if (t1b.ok) return t1b;
   }

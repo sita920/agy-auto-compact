@@ -71,6 +71,7 @@ export async function evaluateStop(input, deps = {}) {
           usedPct: hasUsedPct ? usedPct : null,
           promptTokens: validPromptTokens,
           band: 'COMPACT_DUE',
+          async: true,
         },
         { pluginDataDir: deps.pluginDataDir }
       );
