@@ -11,6 +11,7 @@ import {
   writeConvStateAtomic,
   writeJsonOut,
 } from './common.mjs';
+import { collectTelemetry } from '../sidecars/daemon/telemetry.mjs';
 
 function buildInjectResponse(systemMessageObj) {
   return {
@@ -37,7 +38,8 @@ function finalizePreInvocation(input, deps, telemetry) {
   const state = readConvState(artifactDir, conversationId);
   const scanFn = deps.scanCheckpoints || scanTranscriptCheckpoints;
   const scanned = scanFn(artifactDir);
-  const checkpointSig = String(scanned?.checkpointSig || telemetry?.checkpointSig || '');
+  const rawCheckpointSig = String(scanned?.checkpointSig || telemetry?.checkpointSig || '');
+  const checkpointSig = rawCheckpointSig && !rawCheckpointSig.startsWith('0:') ? rawCheckpointSig : '';
 
   // 1. Checkpoint hydration (strictly once per checkpointSig)
   if (checkpointSig && checkpointSig !== (state.lastHydratedCheckpointSig || '')) {
@@ -126,9 +128,25 @@ export function evaluatePreInvocation(input, deps = {}) {
   }
 
   const conversationId = String(input?.conversationId || input?.cascadeId || '').trim();
-  const telemetryResult = deps.getTelemetry
+  let telemetryResult = deps.getTelemetry
     ? deps.getTelemetry(input)
     : readCliStatusSnapshot(conversationId, { maxAgeMs: 15000, agyDir: deps.agyDir });
+
+  // Background conversation fallback: cli-status-snapshot.json only tracks the foreground activeConversation.
+  if (!telemetryResult && !deps.getTelemetry && (conversationId || artifactDir)) {
+    try {
+      const fallback = collectTelemetry({
+        conversationId,
+        artifactDir,
+        agyDir: deps.agyDir,
+      });
+      if (fallback && fallback.source !== 'none') {
+        telemetryResult = fallback;
+      }
+    } catch {
+      // non-fatal
+    }
+  }
 
   if (telemetryResult && typeof telemetryResult.then === 'function') {
     return telemetryResult.then((resolved) => finalizePreInvocation(input, deps, resolved));

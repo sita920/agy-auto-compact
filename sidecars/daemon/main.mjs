@@ -487,6 +487,7 @@ export function createDaemonServer({
             homeDir,
             pluginDataDir: dataDir,
             env,
+            force: Boolean(body.force),
             timeoutMs: 30000,
             pollCheckpoint: () => {
               const nextT = collectTelemetry({ conversationId: cid, artifactDir, snapshotPath: defaultSnapshotPath });

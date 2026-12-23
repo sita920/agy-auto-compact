@@ -353,6 +353,66 @@ const INSPECT_COMPOSER_SCRIPT = `(() => {
   return { found: false, selector: null, nonEmpty: false, textLength: 0 };
 })()`;
 
+function buildFocusAndVerifyEmptyScript(selector) {
+  return `(() => {
+    const el = document.querySelector(${JSON.stringify(selector)});
+    if (!el) return { ok: false, reason: 'composer_missing' };
+    el.focus();
+    const current = ('value' in el && typeof el.value === 'string') ? el.value : (el.innerText || el.textContent || '');
+    if (current.trim().length > 0) return { ok: false, reason: 'composer_not_empty' };
+    return { ok: true };
+  })()`;
+}
+
+const CLICK_TYPEAHEAD_COMPACT_SCRIPT = `(() => {
+  const items = Array.from(document.querySelectorAll('[id^="typeahead-item-"], [role="option"]'));
+  for (const item of items) {
+    const rect = item.getBoundingClientRect ? item.getBoundingClientRect() : { width: 0, height: 0 };
+    if (rect.width === 0 && rect.height === 0) continue;
+    const text = (item.innerText || item.textContent || '').toLowerCase();
+    if (text.includes('compact')) {
+      item.click();
+      return { clicked: true, matched: 'compact' };
+    }
+  }
+  return { clicked: false, count: items.length };
+})()`;
+
+const CLICK_SEND_BUTTON_SCRIPT = `(() => {
+  const selectors = [
+    '[data-testid="input-send-button"]',
+    'button[aria-label*="Send" i]',
+    'button[type="submit"]'
+  ];
+  for (const sel of selectors) {
+    const btn = document.querySelector(sel);
+    if (!btn) continue;
+    const rect = btn.getBoundingClientRect ? btn.getBoundingClientRect() : { width: 0, height: 0 };
+    if (rect.width === 0 && rect.height === 0) continue;
+    if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') continue;
+    btn.click();
+    return { clicked: true, selector: sel };
+  }
+  return { clicked: false };
+})()`;
+
+async function dispatchCdpEnter(session) {
+  await session.send('Input.dispatchKeyEvent', {
+    type: 'rawKeyDown',
+    key: 'Enter',
+    code: 'Enter',
+    windowsVirtualKeyCode: 13,
+    nativeVirtualKeyCode: 13,
+  });
+  await session.send('Input.dispatchKeyEvent', {
+    type: 'keyUp',
+    key: 'Enter',
+    code: 'Enter',
+    windowsVirtualKeyCode: 13,
+    nativeVirtualKeyCode: 13,
+  });
+}
+
 function buildSubmitCompactScript(selector) {
   return `(() => {
     const el = document.querySelector(${JSON.stringify(selector)});
@@ -461,13 +521,21 @@ export async function executeTier1bCdp({
       const pages = Array.isArray(targets)
         ? targets.filter((t) => t?.type === 'page' && t?.webSocketDebuggerUrl && !String(t.url || '').startsWith('devtools://'))
         : [];
-      const target =
-        pages.find((t) => conversationId && (String(t.url || '').includes(conversationId) || String(t.title || '').includes(conversationId))) ||
-        pages.find((t) => /workbench|antigravity/i.test(`${t.url || ''} ${t.title || ''}`)) ||
-        pages[0];
-
-      if (!target?.webSocketDebuggerUrl) {
-        return { ok: false, tier: 'tier1b', skippedReason: 'no_matching_cdp_target' };
+      let target = null;
+      if (conversationId) {
+        target = pages.find(
+          (t) => String(t.url || '').includes(conversationId) || String(t.title || '').includes(conversationId)
+        );
+        if (!target?.webSocketDebuggerUrl) {
+          return { ok: false, tier: 'tier1b', skippedReason: 'target_conversation_not_open' };
+        }
+      } else {
+        target =
+          pages.find((t) => /workbench|antigravity/i.test(`${t.url || ''} ${t.title || ''}`)) ||
+          pages[0];
+        if (!target?.webSocketDebuggerUrl) {
+          return { ok: false, tier: 'tier1b', skippedReason: 'no_matching_cdp_target' };
+        }
       }
       session = await createWebSocketCdpSession(target.webSocketDebuggerUrl, Math.min(timeoutMs, 8000));
     }
@@ -489,10 +557,27 @@ export async function executeTier1bCdp({
       return { ok: false, tier: 'tier1b', skippedReason: 'composer_not_found' };
     }
 
-    // Step 4: Submit /compact
+    // Step 4: Submit /compact (prefer trusted CDP Input.* so background/unfocused Electron windows work reliably)
     let submitRes;
     if (typeof session?.submitCompact === 'function') {
       submitRes = await session.submitCompact('/compact');
+    } else if (typeof session?.send === 'function' && typeof session?.evaluate === 'function') {
+      const sel = composerInfo?.selector || '[data-testid="agent-input-box"] [data-lexical-editor="true"]';
+      const prep = await session.evaluate(buildFocusAndVerifyEmptyScript(sel));
+      if (prep && prep.ok === false) {
+        return { ok: false, tier: 'tier1b', skippedReason: prep.reason || 'submit_failed' };
+      }
+      await session.send('Input.insertText', { text: '/compact' });
+      await new Promise((r) => setTimeout(r, 250));
+      const ta = await session.evaluate(CLICK_TYPEAHEAD_COMPACT_SCRIPT);
+      if (ta?.clicked) {
+        await new Promise((r) => setTimeout(r, 150));
+      }
+      const btn = await session.evaluate(CLICK_SEND_BUTTON_SCRIPT);
+      if (!btn?.clicked) {
+        await dispatchCdpEnter(session);
+      }
+      submitRes = { ok: true, method: 'cdp_input', typeaheadClicked: Boolean(ta?.clicked), sendButtonClicked: Boolean(btn?.clicked) };
     } else {
       const sel = composerInfo?.selector || '[data-testid="agent-input-box"] [data-lexical-editor="true"]';
       submitRes = await session.evaluate(buildSubmitCompactScript(sel));
@@ -861,6 +946,7 @@ export async function executeCompaction({
   timeoutMs = 15000,
   idleWaitMs,
   idlePollIntervalMs,
+  force = false,
 } = {}) {
   const p = { ...DEFAULT_POLICY, ...(policy || {}) };
   const consecutiveCount = (Number(state?.consecutiveCompactions) || 0) + 1;
@@ -875,8 +961,8 @@ export async function executeCompaction({
 
   const forceHandoff =
     p.mode === 'handoff' ||
-    (Number(state?.consecutiveCompactions) || 0) >= p.maxConsecutiveCompactions ||
-    !compressibleOk;
+    (!force && (Number(state?.consecutiveCompactions) || 0) >= p.maxConsecutiveCompactions) ||
+    (!force && !compressibleOk);
 
   if (forceHandoff) {
     const t2 = await executeTier2Handoff({
@@ -916,6 +1002,9 @@ export async function executeCompaction({
     'not_idle',
     'run_state_unknown',
     'cdp_lock_busy',
+    'composer_not_found',
+    'composer_missing',
+    'submit_failed',
   ]);
   if (probe.tier1bAvailable || cdpImpl) {
     const t1b = await executeTier1bCdp({
@@ -933,10 +1022,13 @@ export async function executeCompaction({
       idlePollIntervalMs,
     });
     if (NO_HANDOFF_SKIP_REASONS.has(t1b.skippedReason)) {
-      // Never silently spawn a Tier 2 handoff conversation when user is typing or session is still busy
+      // Never silently spawn a Tier 2 handoff conversation when user is typing, session is busy, or DOM submit failed
       return buildTier3Notice({ telemetry, capsule, reason: t1b.skippedReason });
     }
     if (t1b.ok) return t1b;
+    if (t1b.error && t1b.skippedReason !== 'target_conversation_not_open' && t1b.skippedReason !== 'no_devtools_port') {
+      return buildTier3Notice({ telemetry, capsule, reason: 'tier1b_error' });
+    }
   }
 
   // Tier 2 Handoff fallback

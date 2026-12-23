@@ -33,6 +33,12 @@ const { evaluateSessionStart } = await import(
 const { evaluatePreInvocation } = await import(
   pathToFileURL(join(PLUGIN_ROOT, 'hooks', 'pre-invocation.mjs')).href
 );
+const { computeChannelMetrics } = await import(
+  pathToFileURL(join(PLUGIN_ROOT, 'sidecars', 'daemon', 'telemetry.mjs')).href
+);
+const { DEFAULT_POLICY } = await import(
+  pathToFileURL(join(PLUGIN_ROOT, 'sidecars', 'daemon', 'policy-engine.mjs')).href
+);
 const { evaluateStop } = await import(
   pathToFileURL(join(PLUGIN_ROOT, 'hooks', 'stop.mjs')).href
 );
@@ -1271,6 +1277,184 @@ test('13. extractCleanUserIntent & scanTranscript strip USER_REQUEST, ADDITIONAL
     assert.ok(!serialized.includes('<ADDITIONAL_METADATA>'));
     assert.ok(!serialized.includes('<SKILL>'));
     assert.ok(!serialized.includes('大段展开'));
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('14. compressibleRatio uses current context (not 1M window) so 200k/1M triggers Tier 1B instead of Handoff', async () => {
+  const tmp = makeTempWorkspace('agy-ratio-');
+  try {
+    // 1M window, 200k promptTokens (30k static + 170k dynamic): compressibleRatio = 170k/200k = 0.85 >= 0.20
+    const metrics = computeChannelMetrics(
+      { systemPrompt: 20000, systemTools: 10000, userInput: 20000, assistant: 50000, toolResults: 100000 },
+      1000000,
+      200000
+    );
+    assert.ok(metrics.compressibleRatio >= 0.84 && metrics.compressibleRatio <= 0.86, `got ${metrics.compressibleRatio}`);
+    assert.ok(metrics.compressibleRatioOfWindow >= 0.16 && metrics.compressibleRatioOfWindow <= 0.18);
+
+    const decision = evaluatePolicy({
+      telemetry: { usedPct: 20, promptTokens: 200000, compressibleRatio: metrics.compressibleRatio },
+      state: {},
+      policy: DEFAULT_POLICY,
+    });
+    assert.equal(decision.band, 'COMPACT_DUE');
+    assert.equal(decision.allowInPlaceCompact, true);
+    assert.equal(decision.action, 'compact');
+
+    // Through executeCompaction: must invoke Tier 1B CDP instead of jumping to Tier 2 Handoff
+    let cdpCalled = false;
+    let lsCalled = false;
+    const lockPath = join(tmp, 'cdp.lock');
+    const execRes = await executeCompaction({
+      conversationId: 'conv-1m-compact',
+      telemetry: { usedPct: 20, promptTokens: 200000, compressibleRatio: metrics.compressibleRatio },
+      state: {},
+      policy: DEFAULT_POLICY,
+      capsule: { estimatedTokens: 300 },
+      env: { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:9', ANTIGRAVITY_CSRF_TOKEN: 'tok' },
+      homeDir: tmp,
+      appDataDir: tmp,
+      lockPath,
+      getRunState: async () => 'RUN_STATE_IDLE',
+      fetchImpl: async () => {
+        lsCalled = true;
+        throw new Error('Tier 2 Handoff must not be called when Tier 1B succeeds');
+      },
+      cdpImpl: {
+        inspectComposer: async () => ({ found: true, nonEmpty: false, textLength: 0 }),
+        submitCompact: async () => {
+          cdpCalled = true;
+          return { ok: true };
+        },
+        close: async () => {},
+      },
+    });
+    assert.equal(execRes.ok, true);
+    assert.equal(execRes.tier, 'tier1b');
+    assert.equal(cdpCalled, true);
+    assert.equal(lsCalled, false);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('15. Tier 1B CDP uses trusted Input.insertText/dispatchKeyEvent and never hijacks wrong foreground tab', async () => {
+  const tmp = makeTempWorkspace('agy-cdp-bg-');
+  try {
+    const lockPath = join(tmp, 'cdp.lock');
+
+    // 1) Background conversation not open in any Electron tab -> target_conversation_not_open (never hijack another tab)
+    const noMatchRes = await executeTier1bCdp({
+      conversationId: 'bg-conv-id-1111',
+      devToolsPort: 49999,
+      lockPath,
+      getRunState: async () => 'RUN_STATE_IDLE',
+      fetchImpl: async () => ({
+        ok: true,
+        json: async () => [
+          {
+            type: 'page',
+            title: 'Other Foreground Chat - Antigravity',
+            url: 'http://127.0.0.1:54753/c/other-fg-conv-9999',
+            webSocketDebuggerUrl: 'ws://127.0.0.1:49999/devtools/page/1',
+          },
+        ],
+      }),
+    });
+    assert.equal(noMatchRes.ok, false);
+    assert.equal(noMatchRes.skippedReason, 'target_conversation_not_open');
+
+    // 2) Trusted CDP Input.insertText + typeahead click + send button path (works on unfocused/background Electron window)
+    const cdpCommands = [];
+    const cdpRes = await executeTier1bCdp({
+      conversationId: 'bg-window-conv-2222',
+      lockPath,
+      getRunState: async () => 'RUN_STATE_IDLE',
+      cdpImpl: {
+        send: async (method, params) => {
+          cdpCommands.push({ method, params });
+          return {};
+        },
+        evaluate: async (expr) => {
+          if (expr.includes('INSPECT_COMPOSER') || expr.includes('textLength')) {
+            return { found: true, selector: '[data-testid="agent-input-box"] [data-lexical-editor="true"]', nonEmpty: false, textLength: 0 };
+          }
+          if (expr.includes('composer_missing')) return { ok: true };
+          if (expr.includes('typeahead-item-')) return { clicked: true, matched: 'compact' };
+          if (expr.includes('input-send-button')) return { clicked: false };
+          return { ok: true };
+        },
+        close: async () => {},
+      },
+    });
+    assert.equal(cdpRes.ok, true);
+    assert.equal(cdpRes.tier, 'tier1b');
+    assert.ok(cdpCommands.some((c) => c.method === 'Input.insertText' && c.params?.text === '/compact'));
+    assert.ok(cdpCommands.some((c) => c.method === 'Input.dispatchKeyEvent' && c.params?.type === 'rawKeyDown' && c.params?.key === 'Enter'));
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('16. Stop & PreInvocation trigger for background conversations when snapshot belongs to another foreground tab', async () => {
+  const tmp = makeTempWorkspace('agy-bg-hook-');
+  try {
+    const agyDir = join(tmp, '.gemini', 'antigravity');
+    const dataDir = join(tmp, 'data');
+    const artDir = join(tmp, 'brain', 'bg-conv-777');
+    mkdirSync(join(agyDir, 'sidecar_data', 'agy-monitor', 'panel', 'data'), { recursive: true });
+    mkdirSync(join(artDir, 'scratch'), { recursive: true });
+
+    // Foreground cli-status-snapshot.json points to a DIFFERENT conversation
+    writeFileSync(
+      join(agyDir, 'sidecar_data', 'agy-monitor', 'panel', 'data', 'cli-status-snapshot.json'),
+      JSON.stringify({
+        updatedAtMs: Date.now(),
+        activeConversation: { cascadeId: 'other-foreground-conv', usedPct: 10, latestPromptTokens: 20000 },
+      })
+    );
+
+    // Background conversation has transcript with 130k input_tokens (65% of 200k fallback -> >= compactDuePct 38% & hardGuardPct 56%)
+    writeTranscriptLines(artDir, [
+      JSON.stringify({ type: 'USER_INPUT', source: 'USER', content: 'Background task prompt' }),
+      JSON.stringify({ type: 'PLANNER_RESPONSE', source: 'MODEL', content: 'Working...', input_tokens: 130000, output_tokens: 500 }),
+    ]);
+
+    // 1) PreInvocation triggers HARD_GUARD even though foreground snapshot is another conversation
+    const preOut = await evaluatePreInvocation(
+      { conversationId: 'bg-conv-777', artifactDirectoryPath: artDir },
+      { agyDir, pluginDataDir: dataDir }
+    );
+    assertPreInvocationContract(preOut);
+    assert.ok(
+      preOut.injectSteps?.[0]?.systemMessage?.systemMessage?.includes('[AUTO-COMPACT HARD_GUARD]'),
+      'Expected HARD_GUARD for background conversation via fallback telemetry'
+    );
+
+    // 2) Stop triggers /api/notify/compact even though foreground snapshot is another conversation
+    const calls = [];
+    await evaluateStop(
+      {
+        conversationId: 'bg-conv-777',
+        artifactDirectoryPath: artDir,
+        cwd: tmp,
+        terminationReason: 'NO_TOOL_CALL',
+        fullyIdle: true,
+      },
+      {
+        agyDir,
+        pluginDataDir: dataDir,
+        notifyDaemon: async (endpoint, payload) => {
+          calls.push({ endpoint, payload });
+        },
+      }
+    );
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].endpoint, '/api/notify/compact');
+    assert.equal(calls[0].payload.conversationId, 'bg-conv-777');
+    assert.equal(calls[0].payload.async, true);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

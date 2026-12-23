@@ -9,6 +9,7 @@ import {
   writeConvStateAtomic,
   writeJsonOut,
 } from './common.mjs';
+import { collectTelemetry } from '../sidecars/daemon/telemetry.mjs';
 
 export async function evaluateStop(input, deps = {}) {
   const artifactDir = typeof input?.artifactDirectoryPath === 'string'
@@ -33,9 +34,26 @@ export async function evaluateStop(input, deps = {}) {
   const conversationId = String(input?.conversationId || input?.cascadeId || '').trim();
   const cwd = typeof input?.cwd === 'string' ? input.cwd : (typeof input?.workspacePath === 'string' ? input.workspacePath : '');
 
-  const telemetry = deps.getTelemetry
+  let telemetry = deps.getTelemetry
     ? await deps.getTelemetry(input)
     : readCliStatusSnapshot(conversationId, { maxAgeMs: 15000, agyDir: deps.agyDir });
+
+  // Background conversation fallback: cli-status-snapshot.json only tracks the foreground activeConversation.
+  // Fall back to read-only SQLite / transcript telemetry so background sessions trigger identically.
+  if (!telemetry && !deps.getTelemetry && (conversationId || artifactDir)) {
+    try {
+      const fallback = collectTelemetry({
+        conversationId,
+        artifactDir,
+        agyDir: deps.agyDir,
+      });
+      if (fallback && fallback.source !== 'none') {
+        telemetry = fallback;
+      }
+    } catch {
+      // non-fatal
+    }
+  }
 
   if (!telemetry || typeof telemetry !== 'object') {
     return {};

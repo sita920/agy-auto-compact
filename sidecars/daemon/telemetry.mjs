@@ -50,7 +50,7 @@ export function createEmptyChannels() {
 /**
  * Compute static floor, dynamic payload, and compressibility ratio from the 10 channels.
  */
-export function computeChannelMetrics(channels = {}, maxContextTokens = 0) {
+export function computeChannelMetrics(channels = {}, maxContextTokens = 0, promptTokens = 0) {
   const normalized = createEmptyChannels();
   for (const name of CHANNEL_NAMES) {
     const v = Number(channels?.[name]);
@@ -80,7 +80,13 @@ export function computeChannelMetrics(channels = {}, maxContextTokens = 0) {
   const maxTok = Number.isFinite(Number(maxContextTokens)) && Number(maxContextTokens) > 0
     ? Number(maxContextTokens)
     : 0;
-  const compressibleRatio = maxTok > 0 ? compressibleTokens / maxTok : 0;
+  const promptTok = Number.isFinite(Number(promptTokens)) && Number(promptTokens) > 0
+    ? Number(promptTokens)
+    : 0;
+  const channelTotal = staticFloor + dynamicPayload;
+  const effectiveTotal = Math.max(promptTok, channelTotal);
+  const compressibleRatio = effectiveTotal > 0 ? Math.min(1, compressibleTokens / effectiveTotal) : 0;
+  const compressibleRatioOfWindow = maxTok > 0 ? Math.min(1, compressibleTokens / maxTok) : 0;
 
   return {
     channels: normalized,
@@ -88,6 +94,7 @@ export function computeChannelMetrics(channels = {}, maxContextTokens = 0) {
     dynamicPayload,
     compressibleTokens,
     compressibleRatio,
+    compressibleRatioOfWindow,
   };
 }
 
@@ -515,7 +522,7 @@ export function readSqliteTelemetry(cascadeId, { agyDir, dbPath, maxRetries = 3 
         // Table `gen_metadata` may be absent
       }
 
-      const metrics = computeChannelMetrics(channels, max);
+      const metrics = computeChannelMetrics(channels, max, used);
       const value = {
         cascadeId: cascadeId || '',
         dbPath: file,
@@ -628,7 +635,7 @@ function scanTranscriptFallback(artifactDir) {
 
   const maxContextTokens = 200000;
   const promptTokens = latestPromptTokens || (channels.userInput + channels.assistant + channels.toolResults + channels.subagent + channels.checkpoint);
-  const metrics = computeChannelMetrics(channels, maxContextTokens);
+  const metrics = computeChannelMetrics(channels, maxContextTokens, promptTokens);
 
   return {
     usedPct: maxContextTokens > 0 ? Number(((promptTokens / maxContextTokens) * 100).toFixed(2)) : 0,
@@ -724,7 +731,7 @@ export function collectTelemetry({
   const rawChannels = sqliteData?.hasBreakdown
     ? sqliteData.channels
     : (transcriptData?.channels || createEmptyChannels());
-  const metrics = computeChannelMetrics(rawChannels, maxContextTokens);
+  const metrics = computeChannelMetrics(rawChannels, maxContextTokens, promptTokens);
   const hasBreakdown = Boolean(sqliteData?.hasBreakdown || transcriptData);
 
   const checkpointCount = sqliteData?.checkpointCount ?? transcriptData?.checkpointCount ?? 0;
