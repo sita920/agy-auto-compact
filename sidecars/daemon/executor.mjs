@@ -20,7 +20,7 @@ export function resolvePluginDataDir({ homeDir = osHomedirFallback(), env = proc
     env?.AUTO_COMPACT_PLUGIN_DATA || env?.AGY_AUTO_COMPACT_DATA_DIR || env?.PLUGIN_DATA || ''
   ).trim();
   if (explicit && !explicit.includes('${')) return explicit;
-  return join(homeDir, '.gemini', 'antigravity', 'sidecar_data', 'agy-auto-compact', 'daemon', 'data');
+  return join(homeDir, '.gemini', 'antigravity', 'plugin_data', 'agy-auto-compact');
 }
 
 function osHomedirFallback() {

@@ -1460,6 +1460,50 @@ test('16. Stop & PreInvocation trigger for background conversations when snapsho
   }
 });
 
+test('17. Hooks discover daemon-runtime.json & policy.json under plugin_data/agy-auto-compact when PLUGIN_DATA env is unset', async () => {
+  const tmp = makeTempWorkspace('agy-pdata-');
+  const prevAgyDir = process.env.AGY_DIR;
+  const prevPluginData = process.env.PLUGIN_DATA;
+  const prevAutoData = process.env.AUTO_COMPACT_PLUGIN_DATA;
+  const prevLegacyData = process.env.AGY_AUTO_COMPACT_DATA_DIR;
+  try {
+    const fakeAgyDir = join(tmp, '.gemini', 'antigravity');
+    const pluginDataDir = join(fakeAgyDir, 'plugin_data', 'agy-auto-compact');
+    mkdirSync(pluginDataDir, { recursive: true });
+    writeFileSync(
+      join(pluginDataDir, 'daemon-runtime.json'),
+      JSON.stringify({ pid: process.pid, port: 61418, baseUrl: 'http://127.0.0.1:61418', startedAtMs: Date.now() })
+    );
+    writeFileSync(
+      join(pluginDataDir, 'policy.json'),
+      JSON.stringify({ enabled: true, mode: 'auto', preparePct: 31, compactDuePct: 39, hardGuardPct: 57 })
+    );
+
+    process.env.AGY_DIR = fakeAgyDir;
+    delete process.env.PLUGIN_DATA;
+    delete process.env.AUTO_COMPACT_PLUGIN_DATA;
+    delete process.env.AGY_AUTO_COMPACT_DATA_DIR;
+
+    const { readDaemonRuntime } = await import(pathToFileURL(join(PLUGIN_ROOT, 'hooks', 'common.mjs')).href);
+    const rt = readDaemonRuntime();
+    assert.ok(rt, 'readDaemonRuntime must find plugin_data/agy-auto-compact/daemon-runtime.json');
+    assert.equal(rt.port, 61418);
+
+    const pol = loadPolicy();
+    assert.equal(pol.compactDuePct, 39);
+  } finally {
+    if (prevAgyDir === undefined) delete process.env.AGY_DIR;
+    else process.env.AGY_DIR = prevAgyDir;
+    if (prevPluginData === undefined) delete process.env.PLUGIN_DATA;
+    else process.env.PLUGIN_DATA = prevPluginData;
+    if (prevAutoData === undefined) delete process.env.AUTO_COMPACT_PLUGIN_DATA;
+    else process.env.AUTO_COMPACT_PLUGIN_DATA = prevAutoData;
+    if (prevLegacyData === undefined) delete process.env.AGY_AUTO_COMPACT_DATA_DIR;
+    else process.env.AGY_AUTO_COMPACT_DATA_DIR = prevLegacyData;
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

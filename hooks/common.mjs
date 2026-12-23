@@ -53,7 +53,7 @@ export function getPluginDataDir(override) {
     cleanEnvPath(process.env.AUTO_COMPACT_PLUGIN_DATA) ||
     cleanEnvPath(process.env.AGY_AUTO_COMPACT_DATA_DIR) ||
     cleanEnvPath(process.env.PLUGIN_DATA) ||
-    join(os.homedir(), '.gemini', 'antigravity', 'sidecar_data', 'agy-auto-compact')
+    join(getAgyDir(), 'plugin_data', 'agy-auto-compact')
   );
 }
 
@@ -116,6 +116,8 @@ export function loadPolicy(pluginDataDir) {
   ];
   if (!pluginDataDir) {
     candidates.push(
+      join(getAgyDir(), 'plugin_data', 'agy-auto-compact', 'policy.json'),
+      join(getAgyDir(), 'sidecar_data', 'agy-auto-compact', 'policy.json'),
       join(getAgyDir(), 'sidecar_data', 'agy-auto-compact', 'daemon', 'data', 'policy.json')
     );
   }
@@ -337,6 +339,8 @@ export function readDaemonRuntime(pluginDataDir) {
   ];
   if (!pluginDataDir) {
     candidates.push(
+      join(getAgyDir(), 'plugin_data', 'agy-auto-compact', 'daemon-runtime.json'),
+      join(getAgyDir(), 'sidecar_data', 'agy-auto-compact', 'daemon-runtime.json'),
       join(getAgyDir(), 'sidecar_data', 'agy-auto-compact', 'daemon', 'data', 'daemon-runtime.json')
     );
   }
