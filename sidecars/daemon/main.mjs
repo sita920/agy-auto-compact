@@ -138,7 +138,7 @@ function renderStatus(data) {
   $('bandBadge').textContent = d.band || 'NORMAL';
   const fill = $('gaugeFill');
   fill.style.width = pct + '%';
-  fill.style.background = pct >= (p.hardGuardPct || 56) ? 'var(--danger)' : pct >= (p.compactDuePct || 38) ? 'var(--warn)' : 'var(--ok)';
+  fill.style.background = pct >= (p.hardGuardPct || 60) ? 'var(--danger)' : pct >= (p.compactDuePct || 40) ? 'var(--warn)' : 'var(--ok)';
   $('waterText').textContent = pct.toFixed(1) + '% (' + (t.promptTokens || 0) + ' / ' + (t.maxContextTokens || 0) + ')';
   $('compressText').textContent = '可压缩比: ' + (t.compressibleRatio === null || t.compressibleRatio === undefined ? '--' : (t.compressibleRatio * 100).toFixed(1) + '%');
   $('sourceText').textContent = (t.source || '--') + ' | cp:' + (t.checkpointCount ?? 0);
@@ -157,11 +157,11 @@ function renderStatus(data) {
     $('pEnabled').checked = Boolean(p.enabled);
     $('pArchive').checked = Boolean(p.archiveOnHandoff);
     $('pMode').value = p.mode || 'auto';
-    $('pRatio').value = p.minCompressibleRatio ?? 0.2;
-    $('pPrepare').value = p.preparePct ?? 30;
-    $('pCompact').value = p.compactDuePct ?? 38;
-    $('pHard').value = p.hardGuardPct ?? 56;
-    $('pCooldownMin').value = Math.round((p.cooldownMs ?? 600000) / 60000);
+    $('pRatio').value = p.minCompressibleRatio ?? 0.35;
+    $('pPrepare').value = p.preparePct ?? 32;
+    $('pCompact').value = p.compactDuePct ?? 40;
+    $('pHard').value = p.hardGuardPct ?? 60;
+    $('pCooldownMin').value = Math.round((p.cooldownMs ?? 300000) / 60000);
   }
 
   if (data.capsule) {
@@ -509,9 +509,20 @@ export function createDaemonServer({
             const afterTelemetry =
               polledAfterTelemetry ||
               collectTelemetry({ conversationId: cid, artifactDir, snapshotPath: defaultSnapshotPath });
+            const checkpointAdvanced = Boolean(
+              afterTelemetry.checkpointSig && afterTelemetry.checkpointSig !== beforeCpSig
+            );
+            const maxCtx = Number(afterTelemetry.maxContextTokens || telemetry.maxContextTokens) || 0;
+            const staticFloor = Number(afterTelemetry.staticFloor || telemetry.staticFloor) || 0;
+            const estimatedAfterPct =
+              maxCtx > 0 && staticFloor > 0
+                ? Number(Math.min(15, Math.max(6, ((staticFloor + 10000) / maxCtx) * 100)).toFixed(2))
+                : 8.5;
             convStates[cid || '_default'] = recordCompactionOutcome(state, {
               beforePct: telemetry.usedPct,
               afterPct: afterTelemetry.usedPct,
+              checkpointAdvanced,
+              estimatedAfterPct,
               policy,
             });
             saveState();

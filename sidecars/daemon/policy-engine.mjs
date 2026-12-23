@@ -1,14 +1,14 @@
 export const DEFAULT_POLICY = Object.freeze({
   enabled: true,
   mode: 'auto',
-  preparePct: 30,
-  compactDuePct: 38,
-  hardGuardPct: 56,
+  preparePct: 32,
+  compactDuePct: 40,
+  hardGuardPct: 60,
   maxAbsolutePromptTokens: 200000,
-  minCompressibleRatio: 0.20,
-  cooldownMs: 600000,
-  cooldownDeltaPct: 15,
-  minDropPct: 12,
+  minCompressibleRatio: 0.35,
+  cooldownMs: 300000,
+  cooldownDeltaPct: 18,
+  minDropPct: 15,
   maxConsecutiveCompactions: 5,
   archiveOnHandoff: false,
   tierPreference: ['tier1a', 'tier1b', 'tier2', 'tier3'],
@@ -185,22 +185,45 @@ export function evaluatePolicy({ telemetry = {}, state = {}, policy = DEFAULT_PO
 /**
  * Record compaction result, apply cooldown window, and detect low-drop compaction loops.
  */
-export function recordCompactionOutcome(state = {}, { beforePct, afterPct, nowMs = Date.now(), policy = DEFAULT_POLICY } = {}) {
+export function recordCompactionOutcome(
+  state = {},
+  {
+    beforePct,
+    afterPct,
+    checkpointAdvanced = false,
+    estimatedAfterPct = null,
+    nowMs = Date.now(),
+    policy = DEFAULT_POLICY,
+  } = {}
+) {
   const p = { ...DEFAULT_POLICY, ...(policy || {}) };
   const prev = state || {};
   const before = Number(beforePct) || 0;
-  const after = Number(afterPct) || 0;
-  const dropPct = before - after;
-  const lowDrop = dropPct < p.minDropPct;
+  const rawAfter = Number(afterPct) || 0;
+  const rawDropPct = before - rawAfter;
+
+  // Antigravity writes step_type=23 (CHECKPOINT) immediately, while gen_metadata.usedPct only
+  // refreshes on the next LLM call. When checkpointSig advanced but promptTokens hasn't updated yet,
+  // avoid falsely tripping low_drop_loop_guard and estimate the post-compaction floor instead.
+  const pendingMeter = Boolean(checkpointAdvanced) && rawDropPct < p.minDropPct;
+  const effectiveAfter = pendingMeter
+    ? (Number.isFinite(Number(estimatedAfterPct)) ? Number(estimatedAfterPct) : Math.min(rawAfter, 10))
+    : rawAfter;
+  const dropPct = Number((before - effectiveAfter).toFixed(2));
+  const lowDrop = !pendingMeter && dropPct < p.minDropPct;
   const prevConsecutive = Number(prev.consecutiveCompactions) || 0;
 
   return {
     ...prev,
     lastCompactionAtMs: nowMs,
-    lastCompactionUsedPct: after,
+    lastCompactionUsedPct: effectiveAfter,
     lastDropPct: dropPct,
     cooldownUntilMs: nowMs + p.cooldownMs,
-    cooldownReason: lowDrop ? 'low_drop_loop_guard' : 'post_compaction',
+    cooldownReason: lowDrop
+      ? 'low_drop_loop_guard'
+      : pendingMeter
+        ? 'post_compaction_pending_meter'
+        : 'post_compaction',
     consecutiveCompactions: lowDrop ? prevConsecutive : prevConsecutive + 1,
   };
 }
