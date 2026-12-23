@@ -407,11 +407,24 @@ function buildVerifyOrFallbackInsertScript(selector) {
           sel.addRange(range);
         }
       } catch {}
-      document.execCommand('insertText', false, '/compact');
+      // Lexical handles beforeinput(insertText) reliably even when unfocused
+      try {
+        el.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, cancelable: true, inputType: 'insertText', data: '/compact' }));
+      } catch {}
+      if (!readTxt().toLowerCase().includes('compact')) {
+        try { document.execCommand('insertText', false, '/compact'); } catch {}
+      }
+      if (!readTxt().toLowerCase().includes('compact')) {
+        try {
+          const dt = new DataTransfer();
+          dt.setData('text/plain', '/compact');
+          el.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt }));
+        } catch {}
+      }
     }
     const after = readTxt().toLowerCase();
     return after.includes('compact')
-      ? { ok: true, inserted: true, via: 'execCommand' }
+      ? { ok: true, inserted: true, via: 'beforeinput' }
       : { ok: false, reason: 'insert_failed', text: after };
   })()`;
 }
@@ -526,8 +539,9 @@ function buildBackgroundIframeCompactScript(conversationId) {
         else ed.value = '/compact';
         ed.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: '/compact' }));
       } else {
+        const win = frame.contentWindow || window;
         try {
-          const sel = frame.contentWindow?.getSelection?.() || doc.getSelection?.();
+          const sel = win.getSelection?.() || doc.getSelection?.();
           const range = sel && doc.createRange?.();
           if (range) {
             range.selectNodeContents(ed);
@@ -536,7 +550,27 @@ function buildBackgroundIframeCompactScript(conversationId) {
             sel.addRange(range);
           }
         } catch {}
-        doc.execCommand('insertText', false, '/compact');
+        const readEd = () => (ed.innerText || ed.textContent || '').replace(/\\u200B/g, '').trim().toLowerCase();
+        // Lexical consumes beforeinput(insertText) cleanly inside offscreen/unfocused iframes
+        try {
+          const InpEv = win.InputEvent || InputEvent;
+          ed.dispatchEvent(new InpEv('beforeinput', { bubbles: true, cancelable: true, inputType: 'insertText', data: '/compact' }));
+        } catch {}
+        await sleep(100);
+        if (!readEd().includes('compact')) {
+          try { doc.execCommand('insertText', false, '/compact'); } catch {}
+          await sleep(100);
+        }
+        if (!readEd().includes('compact')) {
+          try {
+            const DT = win.DataTransfer || DataTransfer;
+            const ClipEv = win.ClipboardEvent || ClipboardEvent;
+            const dt = new DT();
+            dt.setData('text/plain', '/compact');
+            ed.dispatchEvent(new ClipEv('paste', { bubbles: true, cancelable: true, clipboardData: dt }));
+          } catch {}
+          await sleep(100);
+        }
       }
 
       const afterInsert = (('value' in ed && typeof ed.value === 'string') ? ed.value : (ed.innerText || ed.textContent || '')).replace(/\u200B/g, '').trim().toLowerCase();
